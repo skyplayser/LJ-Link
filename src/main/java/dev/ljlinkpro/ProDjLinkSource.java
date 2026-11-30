@@ -10,20 +10,26 @@ import org.deepsymmetry.beatlink.DeviceUpdate;
 import org.deepsymmetry.beatlink.LifecycleListener;
 import org.deepsymmetry.beatlink.LifecycleParticipant;
 import org.deepsymmetry.beatlink.VirtualCdj;
+import org.deepsymmetry.beatlink.data.AnalysisTagFinder;
 import org.deepsymmetry.beatlink.data.ArtFinder;
 import org.deepsymmetry.beatlink.data.BeatGridFinder;
 import org.deepsymmetry.beatlink.data.CrateDigger;
+import org.deepsymmetry.beatlink.data.DataReference;
 import org.deepsymmetry.beatlink.data.MetadataFinder;
 import org.deepsymmetry.beatlink.data.TimeFinder;
 import org.deepsymmetry.beatlink.data.TrackMetadata;
+import org.deepsymmetry.beatlink.data.WaveformDetail;
 import org.deepsymmetry.beatlink.data.WaveformFinder;
 import org.deepsymmetry.beatlink.data.WaveformListener;
 import org.deepsymmetry.beatlink.data.WaveformDetailUpdate;
+import org.deepsymmetry.beatlink.data.WaveformPreview;
 import org.deepsymmetry.beatlink.data.WaveformPreviewUpdate;
 
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
@@ -112,10 +118,15 @@ final class ProDjLinkSource implements DeckSource {
                 return;
             }
             Deck dk = hub.deck(u.player);
-            if (u.preview != null) {
-                dk.previewStyle = WaveformEncoder.styleName(u.preview.style);
+            WaveformPreview pv = u.preview;
+            if (pv != null) {
+                dk.previewStyle = WaveformEncoder.styleName(pv.style);
             }
-            dk.setWaveform(u.preview == null ? null : WaveformEncoder.encodePreview(u.preview));
+            dk.setWaveform(pv == null ? null : WaveformEncoder.encodePreview(pv));
+            // The raw PWV4 for the page's own overview (ADR-047); WaveformFinder stays on RGB, so only RGB brings it.
+            rekordboxData(u.player, pv == null ? null : pv.dataReference, RekordboxWaveform.Tag.PWV4,
+                    pv != null && pv.style == WaveformFinder.WaveformStyle.RGB
+                            ? RekordboxWaveform.entries(pv.getData(), RekordboxWaveform.Tag.PWV4.size) : null);
         }
 
         @Override
@@ -124,12 +135,21 @@ final class ProDjLinkSource implements DeckSource {
                 return;
             }
             Deck dk = hub.deck(u.player);
-            if (u.detail != null) {
-                dk.detailStyle = WaveformEncoder.styleName(u.detail.style);
+            WaveformDetail dt = u.detail;
+            if (dt != null) {
+                dk.detailStyle = WaveformEncoder.styleName(dt.style);
             }
-            dk.setDetail(u.detail == null ? null : WaveformEncoder.encodeDetail(u.detail));
+            dk.setDetail(dt == null ? null : WaveformEncoder.encodeDetail(dt));
+            rekordboxData(u.player, dt == null ? null : dt.dataReference, RekordboxWaveform.Tag.PWV5,
+                    dt != null && dt.style == WaveformFinder.WaveformStyle.RGB
+                            ? RekordboxWaveform.entries(dt.getData(), RekordboxWaveform.Tag.PWV5.size) : null);
         }
     };
+    /**
+     * Fetches the waveform tags WaveformFinder does not bring (PWV7, PWV6 from the .2EX file, PWV3 from the .EXT file),
+     * one track after the other (ADR-047). Created in {@link #run}, stopped in {@link #stop}.
+     */
+    private volatile ExecutorService waveTags;
     /** Joining and stopping exclude each other: stop() waits for a join in progress, a join after stop() does nothing. */
     private final Object lifecycle = new Object();
 
@@ -218,6 +238,17 @@ final class ProDjLinkSource implements DeckSource {
                 return;
             }
 
+            // Before the listeners: a metadata or waveform update may ask for waveform tags at once.
+            synchronized (lifecycle) {
+                if (stopped) {
+                    return;
+                }
+                waveTags = Executors.newSingleThreadExecutor(r -> {
+                    Thread t = new Thread(r, "prodjlink-wavetags");
+                    t.setDaemon(true);
+                    return t;
+                });
+            }
             VirtualCdj vcdj = VirtualCdj.getInstance();
             vcdj.setUseStandardPlayerNumber(false);
             vcdj.addUpdateListener(updateListener);
@@ -906,6 +937,84 @@ final class ProDjLinkSource implements DeckSource {
         d.trackBpm = md.getTempo() / 100.0;
         d.durationMs = md.getDuration() * 1000L;
         d.cues = cuesOf(md);
+        if (md.trackType == CdjStatus.TrackType.REKORDBOX && md.trackReference != null) {
+            adopt(player, md.trackReference);
+        } else {
+            d.rekordboxTrack(null);
+        }
+    }
+
+    /**
+     * Raw waveform data from WaveformFinder (PWV4, PWV5) for the page's own drawing (ADR-047). {@code entries} null: the
+     * tag is gone (track unloaded, or the player sent another style).
+     */
+    private void rekordboxData(int player, DataReference ref, RekordboxWaveform.Tag tag, byte[] entries) {
+        if (entries == null || ref == null) {
+            hub.deck(player).dropRekordboxTag(tag);
+            return;
+        }
+        if (!isCurrent(player, ref)) {
+            return;
+        }
+        adopt(player, ref);
+        hub.deck(player).putRekordboxTag(ref, tag, entries);
+    }
+
+    /** True while {@code ref} is the track MetadataFinder has for this player. */
+    private static boolean isCurrent(int player, DataReference ref) {
+        try {
+            TrackMetadata md = MetadataFinder.getInstance().getLatestMetadataFor(player);
+            return md != null && ref.equals(md.trackReference);
+        } catch (IllegalStateException e) {
+            return false; // MetadataFinder stopped
+        }
+    }
+
+    /**
+     * Makes {@code ref} the player's rekordbox track; the first event of a track (metadata or waveform, whichever comes
+     * first) starts fetching its other waveform tags, once per loaded track.
+     */
+    private void adopt(int player, DataReference ref) {
+        if (hub.deck(player).rekordboxTrack(ref)) {
+            requestWaveTags(player, ref);
+        }
+    }
+
+    /**
+     * Fetches PWV7 and PWV6 (.2EX) and PWV3 (.EXT) of the track in the background: through the metadata providers
+     * (CrateDigger reads the file over NFS), otherwise through the player's dbserver (ANLZ_TAG_REQ). WaveformFinder's
+     * preferred style is global and stays RGB, so these come from AnalysisTagFinder; no listener is registered for them.
+     */
+    private void requestWaveTags(int player, DataReference ref) {
+        ExecutorService ex = waveTags;
+        if (ex == null) {
+            return;
+        }
+        try {
+            ex.execute(() -> fetchWaveTags(player, ref));
+        } catch (RejectedExecutionException e) {
+            // stopped meanwhile
+        }
+    }
+
+    private void fetchWaveTags(int player, DataReference ref) {
+        for (RekordboxWaveform.Tag tag : List.of(RekordboxWaveform.Tag.PWV7, RekordboxWaveform.Tag.PWV6, RekordboxWaveform.Tag.PWV3)) {
+            if (stopped || !isCurrent(player, ref)) {
+                return;
+            }
+            try {
+                var section = AnalysisTagFinder.getInstance().requestAnalysisTagFrom(ref, tag.file, tag.name());
+                byte[] entries = RekordboxWaveform.entriesOf(section, tag);
+                Deck d = hub.existingDeck(player);
+                if (entries != null && d != null && !stopped && isCurrent(player, ref)) {
+                    d.putRekordboxTag(ref, tag, entries);
+                }
+            } catch (RuntimeException e) {
+                // Generic on purpose: no track data in the log.
+                System.err.println("Waveform tags of player " + player + " not readable: " + e.getClass().getSimpleName());
+                return;
+            }
+        }
     }
 
     /** Hot cues (A-H, hot &gt; 0) and memory points (hot == 0) with their time in ms and an optional color. */
@@ -974,7 +1083,8 @@ final class ProDjLinkSource implements DeckSource {
 
     @Override
     public java.util.List<java.util.Map<String, Object>> info(int deck) {
-        return DeckInspector.sections(deck);
+        Deck d = hub.existingDeck(deck);
+        return DeckInspector.sections(deck, d == null ? null : d.rb);
     }
 
     @Override
@@ -988,6 +1098,9 @@ final class ProDjLinkSource implements DeckSource {
         synchronized (lifecycle) {
             if (positions != null) {
                 positions.shutdownNow();
+            }
+            if (waveTags != null) {
+                waveTags.shutdownNow();
             }
             stopBeatLink();
         }

@@ -410,6 +410,12 @@ final class Hub {
         return d == null ? null : d.detail;
     }
 
+    /** The raw waveform tags of a deck's rekordbox track (ADR-047), or null. */
+    RekordboxWaveform.Tags rekordbox(int deckNumber) {
+        Deck d = decks.get(deckNumber);
+        return d == null ? null : d.rb;
+    }
+
     void onClientCount(java.util.function.IntConsumer listener) {
         clientCountListener = listener == null ? n -> { } : listener;
     }

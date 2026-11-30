@@ -222,6 +222,14 @@ final class Deck {
      * kind (intro, up, chorus, down, outro); {@link #phraseEndBeat} is the beat after the last phrase. Null when unknown. */
     volatile Phrases phrases;
     volatile byte[] detail;
+    /** Raw waveform tags of the loaded rekordbox track (ADR-047), null when none have arrived (yet). */
+    volatile RekordboxWaveform.Tags rb;
+    /** Raised on every change of {@link #rb}, so the page fetches the drawn data again. */
+    volatile int rbVersion;
+    /** Raised when the rekordbox track changes, so the page drops the data of the previous one at once. */
+    volatile int rbTrack;
+    /** The track {@link #rb} belongs to (a beat-link DataReference); guarded by this. */
+    private Object rbRef;
 
     /** Stays the same while the device is on the network and across restarts (unlike {@link #number}). */
     String key() {
@@ -253,6 +261,41 @@ final class Deck {
         cues = java.util.List.of();
         phrases = null;
         metaHint = null;
+        rekordboxTrack(null);
+    }
+
+    /**
+     * The rekordbox track whose waveform tags are kept from now on ({@code null}: none). Another track drops the tags of
+     * the previous one. True when the track is new and not null: then its tags must be fetched.
+     */
+    synchronized boolean rekordboxTrack(Object ref) {
+        if (java.util.Objects.equals(ref, rbRef)) {
+            return false;
+        }
+        rbRef = ref;
+        rb = null;
+        rbTrack++;
+        rbVersion++;
+        return ref != null;
+    }
+
+    /** Keeps the entries of one tag; ignored when they belong to another track than the current one. */
+    synchronized void putRekordboxTag(Object ref, RekordboxWaveform.Tag tag, byte[] entries) {
+        if (ref == null || !ref.equals(rbRef)) {
+            return;
+        }
+        rb = (rb == null ? RekordboxWaveform.Tags.EMPTY : rb).with(tag, entries);
+        rbVersion++;
+    }
+
+    /** Drops one tag (its source has no such data any more). */
+    synchronized void dropRekordboxTag(RekordboxWaveform.Tag tag) {
+        RekordboxWaveform.Tags t = rb;
+        if (t == null || t.get(tag) == null) {
+            return;
+        }
+        rb = t.with(tag, null);
+        rbVersion++;
     }
 
     /** Stores a new position sample; velocity is estimated from the previous sample. */
@@ -391,6 +434,18 @@ final class Deck {
         m.put("hasDetail", detail != null);
         m.put("previewStyle", previewStyle);
         m.put("detailStyle", detailStyle);
+        // Rekordbox tracks: which tags are here (ADR-047); the page then loads /wave/detail and /wave/overview.
+        RekordboxWaveform.Tags tags = rb;
+        if (tags == null) {
+            m.put("rb", null);
+        } else {
+            Map<String, Object> r = new LinkedHashMap<>();
+            r.put("t", rbTrack);
+            r.put("v", rbVersion);
+            r.put("detail", tags.hasDetail());
+            r.put("overview", tags.hasOverview());
+            m.put("rb", r);
+        }
         m.put("loop", loop == null ? null : java.util.List.of(loop[0], loop[1]));
         m.put("hasBeats", beatTimes != null);
         m.put("beatVersion", beatVersion);
