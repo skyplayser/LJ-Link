@@ -59,6 +59,51 @@ class VjLinkTest {
         assertEquals(128 / 255.0, b[2], 1e-9);
     }
 
+    /** A playing deck at 10 s: the frames of the last tick are 1495..1500. */
+    private static Deck playingDeck(Hub hub) {
+        Deck d = hub.scope("pioneer", "pioneer", true, "Pro DJ Link").deck(1);
+        d.hasTrack = true;
+        d.playing = true;
+        d.durationMs = 20_000;
+        return d;
+    }
+
+    @Test
+    void wavePrefersTheRealBandsOfRekordbox() {
+        Hub hub = new Hub(1_000_000_000L, false);
+        Deck d = playingDeck(hub);
+        // Colour detail: a red frame (bass) at 10 s.
+        byte[] detail = new byte[3000 * 4];
+        detail[1500 * 4] = (byte) 255;
+        detail[1500 * 4 + 1] = (byte) 255;
+        d.detail = detail;
+        VjLink vj = new VjLink(hub, "test");
+        Map<String, Object> w = vj.waveMessage(d, 10_000);
+        assertEquals(1.0, w.get("bass"));
+        assertEquals(0.0, w.get("mid"));
+        assertEquals(0.0, w.get("high"));
+
+        // With PWV7 the bands come from it: (128, 0, 0) is full bass, (0, 0, 64) half-way up the highs' curve.
+        byte[] pwv7 = new byte[3000 * 3];
+        pwv7[1499 * 3] = (byte) 128;
+        pwv7[1500 * 3 + 2] = 64;
+        d.rekordboxTrack("track");
+        d.putRekordboxTag("track", RekordboxWaveform.Tag.PWV7, pwv7);
+        w = vj.waveMessage(d, 10_000);
+        assertEquals(1.0, w.get("bass"));
+        assertEquals(0.0, w.get("mid"));
+        assertEquals(Math.round(16 / 31.0 * 1000) / 1000.0, w.get("high"));
+
+        // Colour detail of the legacy format: R = bass, B = highs.
+        d.rekordboxTrack(null);
+        detail[1500 * 4 + 1] = 0;
+        detail[1500 * 4 + 3] = (byte) 255;
+        w = vj.waveMessage(d, 10_000);
+        assertEquals(0.0, w.get("bass"));
+        assertEquals(1.0, w.get("high"));
+        assertEquals(java.util.List.of(1495, 1500), java.util.Arrays.stream(VjLink.frames(3000, 10_000)).boxed().toList());
+    }
+
     /** A playing master deck at 120 BPM: phrase warnings, the phrase change, a hot cue, a loop, then the deck goes away. */
     @Test
     void streamsEventsOfAPlayingDeck() throws Exception {
