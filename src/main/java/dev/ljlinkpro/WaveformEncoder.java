@@ -1,15 +1,18 @@
 package dev.ljlinkpro;
 
-import org.deepsymmetry.beatlink.data.WaveformFinder.ThreeBandLayer;
 import org.deepsymmetry.beatlink.data.WaveformDetail;
 import org.deepsymmetry.beatlink.data.WaveformFinder.WaveformStyle;
 import org.deepsymmetry.beatlink.data.WaveformPreview;
 
 import java.awt.Color;
+import java.nio.ByteBuffer;
 
 /**
- * Reduces a beat-link waveform preview to a style-independent format: 4 bytes per segment
- * (height 0-255, red, green, blue). The browser only needs to draw bars.
+ * Reduces a beat-link waveform to the style-independent legacy format: 4 bytes per segment (height 0-255, red, green,
+ * blue; or three layer heights for "threeband"). The endpoints {@code /api/deck/{n}/waveform} and {@code /detail}, older
+ * pages and VJ-Link use it. The bytes are decoded by {@link RekordboxWaveform} from the raw tag data
+ * ({@code getData()} and {@code style} only), never by beat-link's segment methods. Rekordbox decks are drawn by the
+ * page from {@link RekordboxWaveform} directly (ADR-047).
  */
 final class WaveformEncoder {
     private WaveformEncoder() {}
@@ -19,82 +22,121 @@ final class WaveformEncoder {
         return style == WaveformStyle.THREE_BAND ? "threeband" : "color";
     }
 
-    /** Keeps the hue but lets the strongest channel reach full brightness, like the players' neon look. */
-    private static Color vivid(int r, int g, int b) {
-        int max = Math.max(1, Math.max(r, Math.max(g, b)));
-        return new Color(Math.min(255, r * 255 / max), Math.min(255, g * 255 / max), Math.min(255, b * 255 / max));
+    /**
+     * Overview, one entry per segment. RGB (PWV4): the back height with the front colour (R = d3, G = d4, B = d5), the
+     * heights stretched as in {@link RekordboxWaveform#overview}; a silent segment is a white baseline. BLUE (the
+     * expanded PWAV, 2 bytes a segment): height scaled to the track's tallest segment, beat-link's two blues. THREE_BAND
+     * (PWV6): the cumulative layers low, low + mid, everything.
+     */
+    static byte[] encodePreview(WaveformPreview pv) {
+        ByteBuffer data = pv.getData();
+        return switch (pv.style) {
+            case RGB -> previewRgb(RekordboxWaveform.entries(data, RekordboxWaveform.Tag.PWV4.size));
+            case THREE_BAND -> previewThreeBand(RekordboxWaveform.entries(data, RekordboxWaveform.Tag.PWV6.size));
+            case BLUE -> previewBlue(RekordboxWaveform.entries(data, 2));
+        };
     }
 
-    static byte[] encodePreview(WaveformPreview pv) {
-        int n = pv.segmentCount;
-        int max = Math.max(1, pv.maxHeight);
+    private static byte[] previewRgb(byte[] pwv4) {
+        if (pwv4 == null) {
+            return null;
+        }
+        int n = pwv4.length / 6;
+        byte[] cols = RekordboxWaveform.overview(RekordboxWaveform.Tags.EMPTY.with(RekordboxWaveform.Tag.PWV4, pwv4),
+                RekordboxWaveform.RGB, n);
         byte[] out = new byte[n * 4];
         for (int i = 0; i < n; i++) {
-            int height;
-            Color color;
-            if (pv.style == WaveformStyle.THREE_BAND) {
-                // Cumulative layers for painting back to front: low, low+mid, everything.
-                out[i * 4] = (byte) Math.min(255, pv.segmentHeight(i, ThreeBandLayer.LOW) * 255 / max);
-                out[i * 4 + 1] = (byte) Math.min(255, pv.segmentHeight(i, ThreeBandLayer.MID) * 255 / max);
-                out[i * 4 + 2] = (byte) Math.min(255, pv.segmentHeight(i, ThreeBandLayer.HIGH) * 255 / max);
-                continue;
-            } else {
-                height = pv.segmentHeight(i, false);
-                Color c = pv.segmentColor(i, false);
-                color = pv.style == WaveformStyle.RGB ? vivid(c.getBlue(), c.getGreen(), c.getRed()) : c;
-            }
-            out[i * 4] = (byte) Math.min(255, height * 255 / max);
-            out[i * 4 + 1] = (byte) color.getRed();
-            out[i * 4 + 2] = (byte) color.getGreen();
-            out[i * 4 + 3] = (byte) color.getBlue();
+            int c = RekordboxWaveform.HEADER + i * RekordboxWaveform.OVERVIEW_COLUMN;
+            int hb = cols[c] & 0xff;
+            int hf = cols[c + 1] & 0xff;
+            // The front colour; a silent segment (no front) keeps its white back colour, so its baseline stays visible.
+            int colour = hf == 0 ? c + 2 : c + 5;
+            out[i * 4] = (byte) ((hb * 255 + RekordboxWaveform.OVERVIEW_ROWS / 2) / RekordboxWaveform.OVERVIEW_ROWS);
+            out[i * 4 + 1] = cols[colour];
+            out[i * 4 + 2] = cols[colour + 1];
+            out[i * 4 + 3] = cols[colour + 2];
+        }
+        return out;
+    }
+
+    private static byte[] previewThreeBand(byte[] pwv6) {
+        if (pwv6 == null) {
+            return null;
+        }
+        int n = pwv6.length / 3;
+        byte[] cols = RekordboxWaveform.overview(RekordboxWaveform.Tags.EMPTY.with(RekordboxWaveform.Tag.PWV6, pwv6),
+                RekordboxWaveform.THREE_BAND, n);
+        byte[] out = new byte[n * 4];
+        for (int i = 0; i < n; i++) {
+            int c = RekordboxWaveform.HEADER + i * RekordboxWaveform.OVERVIEW_COLUMN;
+            // The legacy painter draws byte 2 outermost: low, low + mid, the whole stack.
+            out[i * 4] = cols[c + 2];
+            out[i * 4 + 1] = cols[c + 1];
+            out[i * 4 + 2] = cols[c];
+        }
+        return out;
+    }
+
+    private static byte[] previewBlue(byte[] data) {
+        if (data == null) {
+            return null;
+        }
+        int n = data.length / 2;
+        int max = 1;
+        for (int i = 0; i < n; i++) {
+            max = Math.max(max, data[2 * i] & 0x1f);
+        }
+        byte[] out = new byte[n * 4];
+        for (int i = 0; i < n; i++) {
+            Color c = (data[2 * i + 1] & 0x07) >= 5 ? WaveformPreview.INTENSE_COLOR : WaveformPreview.NORMAL_COLOR;
+            out[i * 4] = (byte) Math.min(255, (data[2 * i] & 0x1f) * 255 / max);
+            out[i * 4 + 1] = (byte) c.getRed();
+            out[i * 4 + 2] = (byte) c.getGreen();
+            out[i * 4 + 3] = (byte) c.getBlue();
         }
         return out;
     }
 
     /**
-     * Detail waveform, one entry per frame (150 per second): 4 bytes (height 0-255, red, green, blue).
-     * Heights are normalized to the maximum of the waveform style.
+     * Detail waveform, one entry per frame (150 per second): height 0-255 and the colour of {@link RekordboxWaveform#detail}
+     * (RGB from PWV5, the blue palette from PWV3), or the three bands low, mid, high of PWV7 for "threeband". Heights use
+     * the fixed full scale 31 (no per-track normalisation).
      */
     static byte[] encodeDetail(WaveformDetail d) {
-        int n = d.getFrameCount();
-        boolean threeBand = d.style == WaveformStyle.THREE_BAND;
-        byte[] out = new byte[n * 4];
-        int[] heights = new int[n];
-        int[] layers = new int[threeBand ? n * 3 : 0];
-        int max = 1;
-        for (int i = 0; i < n; i++) {
-            int height;
-            Color color;
-            if (threeBand) {
-                int low = d.segmentHeight(i, 1, ThreeBandLayer.LOW);
-                int mid = d.segmentHeight(i, 1, ThreeBandLayer.MID);
-                int high = d.segmentHeight(i, 1, ThreeBandLayer.HIGH);
-                layers[i * 3] = low;
-                layers[i * 3 + 1] = mid;
-                layers[i * 3 + 2] = high;
-                max = Math.max(max, Math.max(low, Math.max(mid, high)));
-                continue;
-            } else {
-                height = d.segmentHeight(i, 1);
-                Color c = d.segmentColor(i, 1);
-                color = d.style == WaveformStyle.RGB ? vivid(c.getRed(), c.getBlue(), c.getGreen()) : c;
-            }
-            heights[i] = height;
-            max = Math.max(max, height);
-            out[i * 4 + 1] = (byte) color.getRed();
-            out[i * 4 + 2] = (byte) color.getGreen();
-            out[i * 4 + 3] = (byte) color.getBlue();
+        RekordboxWaveform.Tag tag = switch (d.style) {
+            case RGB -> RekordboxWaveform.Tag.PWV5;
+            case BLUE -> RekordboxWaveform.Tag.PWV3;
+            case THREE_BAND -> RekordboxWaveform.Tag.PWV7;
+        };
+        int kind = switch (d.style) {
+            case RGB -> RekordboxWaveform.RGB;
+            case BLUE -> RekordboxWaveform.BLUE;
+            case THREE_BAND -> RekordboxWaveform.THREE_BAND;
+        };
+        byte[] entries = RekordboxWaveform.entries(d.getData(), tag.size);
+        byte[] full = RekordboxWaveform.detail(RekordboxWaveform.Tags.EMPTY.with(tag, entries), kind);
+        if (full == null) {
+            return null;
         }
-        // Scale to the loudest frame of this track so quiet exports still fill the display.
-        for (int i = 0; i < n; i++) {
+        boolean threeBand = full[0] == RekordboxWaveform.THREE_BAND;
+        byte[] out = new byte[full.length - RekordboxWaveform.HEADER];
+        for (int o = 0; o < out.length; o += 4) {
+            int f = RekordboxWaveform.HEADER + o;
+            out[o] = scale31(full[f]);
             if (threeBand) {
-                for (int k = 0; k < 3; k++) {
-                    out[i * 4 + k] = (byte) Math.min(255, layers[i * 3 + k] * 255 / max);
-                }
+                out[o + 1] = scale31(full[f + 1]);
+                out[o + 2] = scale31(full[f + 2]);
             } else {
-                out[i * 4] = (byte) Math.min(255, heights[i] * 255 / max);
+                out[o + 1] = full[f + 1];
+                out[o + 2] = full[f + 2];
+                out[o + 3] = full[f + 3];
             }
         }
         return out;
+    }
+
+    /** 0..31 to 0..255, rounded. */
+    private static byte scale31(byte q) {
+        return (byte) (((q & 0xff) * 255 + 15) / 31);
     }
 }
