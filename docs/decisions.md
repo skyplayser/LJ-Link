@@ -22,6 +22,7 @@ beat-link 8.0 contains `VirtualRekordbox` (EXPERIMENTAL), used when an Opus Quad
 The spike logs `proxyingRekordbox` so Phase 0 shows which mode is active.
 
 ## ADR-005: Phrases via AnalysisTagFinder (".EXT", "PSSI")
+*The 3-band part is superseded by ADR-047: WaveformFinder stays on RGB; PWV7 and PWV6 are fetched with AnalysisTagFinder.*
 Song structure is read from the `PSSI` tag of the `.EXT` analysis file, as in beat-link's own
 `WaveformDetailComponent`. The 3-band waveform is requested via `WaveformFinder.setPreferredStyle(THREE_BAND)`.
 
@@ -64,12 +65,15 @@ The product is called LJ Link (not BoothView, to avoid a conflict with an existi
 and passed to jpackage as the installer and app icon.
 
 ## ADR-012: Player look of the waveforms
+*For rekordbox tracks superseded by ADR-047; the layered painting below stays for Denon, LJL Link/Serato and the demo.*
 Three-band waveforms are sent as layers and painted like the players: detail = independent bands low (blue), mid (amber),
 high (white); overview = cumulative layers painted outermost first. RGB/blue tracks are sent as height plus color. Loops are
 orange (saved loops dimmer, the active loop brighter), memory cues red, hot cues in the colors stored in the DJ's library, with letters.
 Paused players report no moving position, so it is derived from the last beat number and the beat grid.
 
 ## ADR-013: Live position channel and RGB default
+*The palette sentence is superseded by ADR-047: the overview's red/blue swap was wrong (measured: R = d3, B = d5), the
+brightening is gone, and LJ Link decodes the waveform bytes itself instead of using beat-link's colour methods.*
 Positions travel on their own compact `pos` WebSocket message (`{"type":"pos","deck":n,"p":ms,"v":speed}`, extended in ADR-024), sampled every 20 ms
 on the server (about 45-50 messages/s per deck, measured). The speed `v` is measured from consecutive samples, so it follows
 scratching; changes faster than about 6x speed count as jumps (cue, loop) and keep the old speed. The browser extrapolates
@@ -261,7 +265,8 @@ track-change events and only sends decks on a change. So LJ Link gets its own re
   jumped to), `loop` (on/off with beats).
 - `wave` (~30/s, master deck): bass/mids/highs from the detail waveform at the play position (strongest frame since the
   last message, so no kick is missed); colour waveforms are split by red/green/blue (rekordbox colours lows red, highs
-  blue), three-band ones are taken as they are; times channel fader and EQ when the mixer reports them.
+  blue), three-band ones are taken as they are; times channel fader and EQ when the mixer reports them. *Rekordbox
+  tracks with 3-band analysis (PWV7) use their real bands (ADR-047).*
 - `mixer` (~10/s) when faders or a crossfader are known (Denon, demo; Pro DJ Link only knows ON AIR).
 - The VJ program may send `{"t":"vj","scene":…,"blackout":…}`; the header shows "VJ-Link connected · Scene …".
 - Phrases: rekordbox phrase analysis (`PSSI` in the `.EXT` file) via beat-link's `AnalysisTagFinder`; the mid and low moods
@@ -837,3 +842,98 @@ Specification: LJL Link `docs/protocol.md`, section "Approval without club.json"
 - Alpha: unit tests (format, 16 KB, forbidden content, device names, the cases of the launcher's
   `tests/diagnose.test.ts`, atomic writing, unwritable folder, throttling, path) and a test
   instance in demo mode; the launcher side (reading, showing) is not yet tested together with LJ Link.
+
+## ADR-047: Waveforms from rekordbox analysis data (BLUE, RGB, 3-BAND, Alpha)
+Until now the colours of rekordbox tracks came partly from beat-link's reading of the bytes and partly from choices by eye
+(ADR-013), and the 3-band data of the CDJ-3000 was never fetched. LJ Link now decodes the analysis tags itself, from their
+raw bytes, and draws BLUE, RGB and 3-BAND in the detail and the overview by fixed, tested rules (`RekordboxWaveform`).
+- **Measurement** (reproducible on any rekordbox library): 399 random tracks of a real library (`ANLZ0000.EXT` and
+  `.2EX`, read-only; nothing of it is in the repository, the tests use synthetic bytes). Per entry each channel is divided
+  by the entry's largest (chromaticity), then the Pearson r between two tags over the same time span. rekordbox colours
+  lows red, mids green and highs blue in PWV5.
+
+  | Tags compared | r on the diagonal | Result |
+  |---|---|---|
+  | PWV4 bytes 3, 4, 5 vs PWV5 R, G, B | 0.88, 0.77, 0.62 (off-diagonal negative: d5–R −0.43, d3–B −0.42) | R = d3, G = d4, B = d5; the old overview had red and blue swapped |
+  | PWV7 bytes 0, 1, 2 vs PWV5 R, G, B (entry by entry) | 0.82, 0.82, 0.61 | low, mid, high (beat-link 8.0.0 reads mid, high, low) |
+  | PWV6 bytes 0, 1, 2 vs PWV4 bytes 3, 4, 5 | 0.70, 0.47, 0.49 | the same order for PWV6 |
+
+  Ranges: no PWV4 colour byte reaches 128 (478,800 entries); the PWV7 maximum is 127, so 128 is full scale; the PWV7 high
+  byte is mostly small (median 5 of 128, 21.9 % exactly 0). The old brightening (`vivid()`) changed 23.4 % of the PWV5
+  entries. The PWV5 layout below agrees with the PWV7 correlation.
+- **Data and fetching**: PWV5 and PWV4 come from `WaveformFinder` as before (its preferred style is global and stays RGB);
+  only `getData()` and `style` are used, never `segmentColor`/`segmentHeight`, so LJ Link stays correct before and after
+  fixes in beat-link. PWV7, PWV6 (`.2EX`) and PWV3 (`.EXT`) are fetched by LJ Link itself with
+  `AnalysisTagFinder.requestAnalysisTagFrom` (metadata providers first, i.e. CrateDigger over NFS, otherwise the
+  player's dbserver with ANLZ_TAG_REQ), in one background thread per source, once per loaded track (keyed on the track's
+  `DataReference`; the first metadata or waveform event of a track starts it; tags that arrive for another track are
+  dropped). No listener is registered for these tags (AnalysisTagFinder's listener path clears all cached tags of a deck
+  whenever one of them has to be fetched, which would disturb the PSSI phrases). The deck keeps the raw entries
+  (`Deck.rb`); its detail view lists them ("Waveform tags").
+- **Bit layouts**: PWV3 1 byte, height `b & 31`, blue index `b >> 5`. PWV5 u16 big-endian: bits 15-13 R, 12-10 G, 9-7 B,
+  6-2 height. PWV7 3 bytes low, mid, high, unsigned, 128 = full scale (above is clamped). PWV6 3 bytes low, mid, high, read
+  signed (a byte >= 128 counts as 0). PWV4 6 bytes `d0..d5`, read signed: `d0..d2` give the blue index, `d3, d4, d5` the
+  colour, `d5` the front height, `max(d3, d4, d5)` the back height (beat-link's documented two-layer preview; djl-analysis
+  describes bytes 3/4/5 as the energy of the low, mid and high third).
+- **Detail** (150 entries a second; per pixel column of the page):
+  - RGB: each 3-bit value expanded linearly, `floor(255 v / 7)` = 0, 36, 72, 109, 145, 182, 218, 255, no brightening;
+    the column takes the tallest entry with its colour (the first on a tie).
+  - BLUE from PWV3: height `b & 31`, colour of the blue index from LJ Link's blue palette (RGB565 `09F1 0AF7 037F 0D5E
+    55BE 757F 757F CF3F`); the column takes the tallest height and the colour of its first entry. Without PWV3 it is
+    derived from PWV5: same height, index `max(R3, G3, B3)`.
+  - 3-BAND from PWV7: low and mid `ceil(31 x / 128)` (`(x * 31 + 127) >> 7`), high through a raised-cosine curve
+    `ceil(31 (0.5 - 0.5 cos(pi x / 128)))` (keeps the noise floor of the highs small, lets hi-hats reach full scale). The
+    column takes each band's maximum separately; every pixel is coloured by the set of bands that reach it (index
+    `low | mid << 1 | high << 2`): 1 `#0055E1` blue, 2 `#FFA600` amber, 3 `#B4690A` brown, 4 `#FFFFFF` white, 5
+    `#D2DCFA`, 6 `#FFF0D7`, 7 `#F5EBD7` cream. Each band is at least 1 px where there is data.
+- **Overview** (pooled on the server for the canvas width `w`): column k takes the entries `[round(k n / w), round((k+1)
+  n / w))`; when that is empty (w above n) the entry under the column's centre. So 400 columns of 1200 entries take 3
+  entries each, and every width works.
+  - RGB and BLUE from PWV4, two layers: per entry `big = max(d3, d4, d5)`, front colour `255 d / big` per channel (the
+    largest 255), back colour 75 % of it; back height `40 big / 127`, front height `40 d5 / 127`, each 1..40, an all-zero
+    entry 0; blue index `8 (max(d0, d1) - d2) / max(d0, d1)`, 7 when outside 0..7 or `max(d0, d1)` is 0. Per column: the
+    heights are the mean of its entries (rounded), the colours and index those of the entry with the tallest back height
+    (the first on a tie). A silent column (no colour, both heights <= 1) becomes a white baseline of height 1 (BLUE: the
+    back colour of index 7). Otherwise the heights are stretched by `40 / maxh` when the tallest single entry of the track
+    `maxh` is below 40. Finally back <= 40 and front <= back. BLUE uses LJ Link's back and front tables by the index
+    (RGB565 back `0A4E 0B11 0377 0C55 5C95 6C97 6C97 9D77`, front `1313 1417 0C9F 15DD 7E1C 961F 961F D75F`).
+  - 3-BAND from PWV6, a stack in tenths: low weighs 1.2, mid 0.6, high 1.2 through `round(128 (0.5 - 0.5 cos(pi x /
+    128)))`; per column the mean of its entries' stacks; the three heights (whole stack, low + mid, low) are scaled by
+    the track's largest unweighted `low + mid + curve(high)` (1..128), so the loudest columns clip at the top. Drawn white,
+    amber, blue from the outside in, each at least 1 px (the centre line is blue).
+- **Fallbacks** (what is drawn when a tag is missing):
+
+  | Setting | Detail | Overview |
+  |---|---|---|
+  | 3-BAND | PWV7, else PWV5 (RGB), else PWV3 (BLUE) | PWV6, else PWV4 (RGB) |
+  | RGB | PWV5, else PWV3 (BLUE), else PWV7 (3-BAND) | PWV4 |
+  | BLUE | PWV3, else from PWV5, else PWV7 (3-BAND) | PWV4 (blue tables) |
+
+  Without any of these tags (and for every other source) the page draws the legacy data as before.
+- **Transport**: `GET /api/deck/{n}/wave/detail?mode=blue|rgb|3band` (4-byte header `[kind, 1, 0, 0]` with kind 1 BLUE,
+  2 RGB, 3 3-BAND, then 4 bytes per entry: height 0..31 and R, G, B; or low, mid, high 0..31 and 0) and
+  `GET /api/deck/{n}/wave/overview?mode=…&w=<device px>` (same header, 8 bytes per column: back and front height 0..40,
+  back R, G, B, front R, G, B; or the three stack heights 0..255 and five zeros); 404 without data, `Cache-Control:
+  no-store`, public for tablets like the other `/api/deck/` routes. The deck JSON gets `rb` (`{t, v, detail, overview}`,
+  null without tags): `t` changes with the track, `v` with every tag. The setting `mode` also accepts `3band`.
+  Unchanged: `/api/deck/{n}/detail` and `/waveform` keep their 4-byte format (now decoded from the raw bytes as well:
+  linear colours, fixed height scale 31, R = d3), the VJ-Link protocol, the LJL Link sender protocol, and the look and
+  format of Denon/StageLinQ, LJL Link/Serato, Serato local and the demo.
+- **Browser**: per part one request at a time, again when mode, `v` or the canvas width change; an answer for a
+  previous track is dropped. Colour strings are cached (no string per pixel column), the played part of the detail is
+  dimmed in one step (`destination-out`), so nested bars keep their exact colours.
+- **Intentional deviations** (LJ Link's own UX): the played part is dimmed (detail 50 %, overview 22 %); the overview is
+  mirrored around the centre line; free bands above and below for the beat grid (ADR-044); loops in orange; playhead at
+  25 % with stepless zoom 4-40 s; heights proportional to the canvas instead of a fixed row raster (at least 1 px);
+  colours in RGB888 (the 565 tables widened by bit replication); LJ Link's own background and day/night themes; the gain
+  values of PWVC (`.2EX`) are not applied.
+- **beat-link issues LJ Link no longer depends on** (reported upstream separately): `WaveformDetail.segmentColor` swaps
+  green and blue; PWV7/PWV6 are read as mid, high, low with ad-hoc factors; `segmentHeight`/`segmentColor` read the same
+  entry repeatedly for `scale > 1`; `WaveformDetail(DataReference, TaggedSection)` tests for the 3-band preview tag and
+  casts to the scroll tag.
+- Alpha: unit tests on synthetic bytes (channel orders, 3-bit expansion, curves, PWV6 stack, blue index and tables,
+  pooling for widths below and above the entry count, silence line and stretch, fallbacks, legacy format, deck state,
+  VJ-Link bands, page texts), a demo run in headless Chrome and a read-only check of the decoding against local analysis
+  files. Not verified on hardware: whether a CDJ-3000's dbserver (or rekordbox Link) answers the `.2EX` requests of
+  AnalysisTagFinder as it does for WaveformFinder; tracks without `.2EX` add beat-link log lines; three extra requests
+  per loaded track.
