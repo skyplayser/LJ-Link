@@ -1679,6 +1679,8 @@ function drawDetail(d, pos) {
     const from = Math.max(0, Math.floor(start));
     const to = Math.min(n - 1, Math.max(from, Math.floor(start + framesPerPx - 1e-6)));
     if (to < 0 || from >= n) continue;
+    // Legacy data keeps its look: the played part at half opacity, column by column.
+    if (!rbd) ctx.globalAlpha = x < headX ? 0.5 : 1;
     if (rbd) {
       if (rbd.kind === RB_3BAND) {
         let ql = 0, qm = 0, qh = 0;
@@ -1689,9 +1691,11 @@ function drawDetail(d, pos) {
           if (src[b + 2] > qh) qh = src[b + 2];
         }
         // Every band at least 1 px where there is data; from the outside in, each level in the colour of the bands
-        // that reach it (3 rects per column).
+        // that reach it (3 rects per column). Each level is one of the three heights itself (min/max only, no sum):
+        // the comparisons below must be exact, or a ring gets the colour of the wrong set of bands.
         const hl = Math.max(1, (ql / 31) * amp), hm = Math.max(1, (qm / 31) * amp), hh = Math.max(1, (qh / 31) * amp);
-        const top = Math.max(hl, hm, hh), low = Math.min(hl, hm, hh), med = hl + hm + hh - top - low;
+        const top = Math.max(hl, hm, hh), low = Math.min(hl, hm, hh);
+        const med = Math.max(Math.min(hl, hm), Math.min(Math.max(hl, hm), hh));
         ctx.fillStyle = SET_COLORS[(hl >= top ? 1 : 0) | (hm >= top ? 2 : 0) | (hh >= top ? 4 : 0)];
         ctx.fillRect(x, mid - top, 1, top * 2);
         ctx.fillStyle = SET_COLORS[(hl >= med ? 1 : 0) | (hm >= med ? 2 : 0) | (hh >= med ? 4 : 0)];
@@ -1733,8 +1737,9 @@ function drawDetail(d, pos) {
       ctx.fillRect(x, mid - bar, 1, Math.max(1, bar * 2));
     }
   }
-  // The part already played at half opacity, in one step: nested bars keep their exact colours.
-  if (headX > 0) {
+  ctx.globalAlpha = 1;
+  // Rekordbox data: the part already played at half opacity in one step, so nested bars keep their exact colours.
+  if (rbd && headX > 0) {
     ctx.globalCompositeOperation = "destination-out";
     ctx.fillStyle = "rgba(0,0,0,0.5)";
     ctx.fillRect(0, 0, headX, h);

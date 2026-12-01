@@ -67,8 +67,9 @@ class WaveformWebTest {
         String detail = function(app, "drawDetail");
         assertTrue(detail.contains("d.data.detailStyle === \"threeband\""), "the legacy three-band painter stays");
         assertFalse(detail.contains("rgb(${"), "no colour string built per pixel column");
-        assertFalse(detail.contains("globalAlpha = x <"), "the played part is dimmed in one step");
-        assertTrue(detail.contains("destination-out"));
+        assertTrue(detail.contains("if (!rbd) ctx.globalAlpha = x < headX ? 0.5 : 1;"), "legacy data keeps its dimming");
+        assertTrue(detail.contains("if (rbd && headX > 0) {") && detail.contains("destination-out"),
+                "rekordbox data: the played part dimmed in one step");
         assertTrue(detail.contains("d.rbDetailV !== rb.dv"), "the detail is loaded again only when a detail tag changes");
         String overview = function(app, "drawOverview");
         assertTrue(overview.contains("paintRbOverview(") && overview.contains("d.rbOverW !== w"), "pooled per canvas width");
@@ -76,5 +77,37 @@ class WaveformWebTest {
         assertTrue(overview.contains("d.data.previewStyle === \"threeband\""), "the legacy overview stays");
         assertFalse(function(app, "paintRbOverview").contains("rgb(${"));
         assertFalse(function(app, "barColor").contains("rgb(${"));
+    }
+
+    /** The 3-band level between the lowest and the tallest band as drawDetail computes it (the same text in Java). */
+    private static double median(double hl, double hm, double hh) {
+        return Math.max(Math.min(hl, hm), Math.min(Math.max(hl, hm), hh));
+    }
+
+    @Test
+    void everyThreeBandRingGetsTheExactSetOfBands() throws IOException {
+        String detail = function(KeepAwakeWebTest.resource("app.js"), "drawDetail");
+        assertTrue(detail.contains("const med = Math.max(Math.min(hl, hm), Math.min(Math.max(hl, hm), hh));"));
+        assertFalse(detail.contains("- top - low"), "no median as sum minus max minus min: rounding moves it off the band");
+        // The level is one of the three heights itself, for every order and tie, so the comparisons that pick a ring's
+        // colour (bands with height >= level) are exact: the ring is never coloured by a wrong or empty set.
+        for (double amp : new double[] {1, 7, 20, 27.5, 33, 45, 57.3, 64, 99.75, 120}) {
+            for (int ql = 0; ql <= 31; ql++) {
+                for (int qm = 0; qm <= 31; qm++) {
+                    for (int qh = 0; qh <= 31; qh++) {
+                        double hl = Math.max(1, (ql / 31.0) * amp);
+                        double hm = Math.max(1, (qm / 31.0) * amp);
+                        double hh = Math.max(1, (qh / 31.0) * amp);
+                        double[] sorted = {hl, hm, hh};
+                        java.util.Arrays.sort(sorted);
+                        double med = median(hl, hm, hh);
+                        assertEquals(sorted[1], med, 0.0);
+                        int set = (hl >= med ? 1 : 0) | (hm >= med ? 2 : 0) | (hh >= med ? 4 : 0);
+                        // Every band except one strictly below the middle level reaches the middle ring.
+                        assertEquals(sorted[0] < sorted[1] ? 2 : 3, Integer.bitCount(set));
+                    }
+                }
+            }
+        }
     }
 }
