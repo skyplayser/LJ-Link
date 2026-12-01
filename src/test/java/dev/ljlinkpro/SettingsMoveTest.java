@@ -99,7 +99,7 @@ class SettingsMoveTest {
         assertTrue(js.contains("if (res.ok === true)"), "imports only after the server accepted the token");
         assertTrue(js.contains("localStorage.setItem(MARK, \"1\")"), "a marker stops later imports");
         // Allow-list with value checks (zoom range, fixed words, booleans), keys looked up with hasOwnProperty.
-        for (String check : new String[] {"s.zoom >= 4 && s.zoom <= 40", "s.mode === \"rgb\" || s.mode === \"blue\"",
+        for (String check : new String[] {"s.zoom >= 4 && s.zoom <= 40", "[\"rgb\", \"blue\", \"3band\"].includes(s.mode)",
                 "typeof s.keepAwake === \"boolean\"", "Object.prototype.hasOwnProperty.call(o, k)"}) {
             assertTrue(js.contains(check), check);
         }

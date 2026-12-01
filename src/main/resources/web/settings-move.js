@@ -25,7 +25,7 @@
     if (s && typeof s === "object" && !Array.isArray(s)) {
       const v = {};
       if (has(s, "zoom") && Number.isInteger(s.zoom) && s.zoom >= 4 && s.zoom <= 40) v.zoom = s.zoom;
-      if (has(s, "mode") && (s.mode === "rgb" || s.mode === "blue")) v.mode = s.mode;
+      if (has(s, "mode") && ["rgb", "blue", "3band"].includes(s.mode)) v.mode = s.mode;
       if (has(s, "theme") && (s.theme === "night" || s.theme === "day")) v.theme = s.theme;
       if (has(s, "view") && ["both", "detail", "overview"].includes(s.view)) v.view = s.view;
       if (has(s, "keepAwake") && typeof s.keepAwake === "boolean") v.keepAwake = s.keepAwake;
