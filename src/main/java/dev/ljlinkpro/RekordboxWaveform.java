@@ -418,19 +418,19 @@ final class RekordboxWaveform {
      * <ul>
      * <li>Colours: the front is d3, d4, d5 scaled so the largest is 255; the back is 75 % of the front (beat-link's
      * documented two-layer preview draws the back at 191 of 255).</li>
-     * <li>Heights on 0..40: back 40 max(d3, d4, d5) / 127, front 40 d5 / 127; at least 1, at most 40; an all-zero entry
-     * has height 0.</li>
+     * <li>Heights on 0..40: back 40 max(d3, d4, d5) / 127, front 40 d5 / 127; at least 1, at most 40. Only an entry
+     * whose six raw bytes are all 0 has height 0 (a byte of 128 or more counts as 0 in the values, not here).</li>
      * <li>Blue index: 8 (max(d0, d1) - d2) / max(d0, d1), 7 when that is outside 0..7 or max(d0, d1) is 0.</li>
      * </ul>
      */
     static int[] pwv4Entry(byte[] e, int i) {
         int o = 6 * i;
-        int d0 = signed(e[o]), d1 = signed(e[o + 1]), d2 = signed(e[o + 2]);
-        int d3 = signed(e[o + 3]), d4 = signed(e[o + 4]), d5 = signed(e[o + 5]);
         int[] r = new int[9];
-        if ((d0 | d1 | d2 | d3 | d4 | d5) == 0) {
+        if ((e[o] | e[o + 1] | e[o + 2] | e[o + 3] | e[o + 4] | e[o + 5]) == 0) {
             return r;
         }
+        int d0 = signed(e[o]), d1 = signed(e[o + 1]), d2 = signed(e[o + 2]);
+        int d3 = signed(e[o + 3]), d4 = signed(e[o + 4]), d5 = signed(e[o + 5]);
         int big = Math.max(d3, Math.max(d4, d5));
         int small = Math.max(d0, d1);
         int idx = small > 0 ? 8 * (small - d2) / small : 7;

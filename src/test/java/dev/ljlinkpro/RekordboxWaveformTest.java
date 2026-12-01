@@ -92,6 +92,22 @@ class RekordboxWaveformTest {
         // Bytes >= 128 are read signed and count as 0.
         int[] signed = RekordboxWaveform.pwv4Entry(bytes(0, 0, 0, 200, 64, 0), 0);
         assertArrayEquals(new int[] {0, 255, 0}, new int[] {signed[3], signed[4], signed[5]});
+        // Only d1 set, to a byte >= 128 (common in real files): not an all-zero entry, so heights 1, no colour, index 7.
+        assertArrayEquals(new int[] {1, 1, 7, 0, 0, 0, 0, 0, 0}, RekordboxWaveform.pwv4Entry(bytes(0, 200, 0, 0, 0, 0), 0));
+    }
+
+    @Test
+    void anEntryWithOnlyAHighByteCountsInTheColumnMean() {
+        // Column of 2: one loud entry (hb 34, hf 12) and one whose only byte is >= 128 (hb 1, hf 1): means 18 and 7.
+        byte[] p = new byte[12];
+        System.arraycopy(WORKED_PWV4, 0, p, 0, 6);
+        System.arraycopy(bytes(0, 0x80, 0, 0, 0, 0), 0, p, 6, 6);
+        byte[] o = RekordboxWaveform.overview(EMPTY.with(RekordboxWaveform.Tag.PWV4, p), RGB, 1);
+        // Stretched by 40 / 34: 40 * 18 / 34 = 21 and 40 * 7 / 34 = 8.
+        assertArrayEquals(new int[] {21, 8, 191, 156, 69, 255, 208, 92}, entry(o, 0, 8));
+        // A column of such entries alone is silence: the white baseline.
+        byte[] s = RekordboxWaveform.overview(EMPTY.with(RekordboxWaveform.Tag.PWV4, p), RGB, 2);
+        assertArrayEquals(new int[] {1, 0, 255, 255, 255, 0, 0, 0}, entry(s, 1, 8));
     }
 
     @Test
