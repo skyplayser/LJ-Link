@@ -106,7 +106,7 @@ is a separate small Mac app for users of Serato DJ Pro that brings the DJ's deck
   Mac the app is replaced and restarts by itself, on Windows the installer opens. A download is only installed if it matches
   the checksum GitHub publishes for it. By default LJ Link also checks by itself and tells you (can be switched off).
 - **Easy to set up:** automatic search, or a guided check that tells you what to change in the network. A demo mode runs without hardware.
-- **English and German**, day and night mode, RGB or blue waveforms, zoom, three views (both, detail, overview), full screen, and
+- **English and German**, day and night mode, blue, RGB or 3-band waveforms, zoom, three views (both, detail, overview), full screen, and
   a layout that works from a phone to a big screen.
 
 <table>

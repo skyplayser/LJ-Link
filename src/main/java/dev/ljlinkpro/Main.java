@@ -321,6 +321,25 @@ public final class Main {
                 ctx.contentType("application/octet-stream").header("Cache-Control", "no-store").result(data);
             }
         });
+        // Rekordbox tracks drawn by the page (ADR-047): the detail per tag entry, the overview pooled to the canvas width.
+        app.get("/api/deck/{n}/wave/detail", ctx -> {
+            byte[] data = RekordboxWaveform.detail(hub.rekordbox(Integer.parseInt(ctx.pathParam("n"))),
+                    RekordboxWaveform.kind(ctx.queryParam("mode")));
+            if (data == null) {
+                ctx.status(404);
+            } else {
+                ctx.contentType("application/octet-stream").header("Cache-Control", "no-store").result(data);
+            }
+        });
+        app.get("/api/deck/{n}/wave/overview", ctx -> {
+            byte[] data = RekordboxWaveform.overview(hub.rekordbox(Integer.parseInt(ctx.pathParam("n"))),
+                    RekordboxWaveform.kind(ctx.queryParam("mode")), RekordboxWaveform.columns(ctx.queryParam("w")));
+            if (data == null) {
+                ctx.status(404);
+            } else {
+                ctx.contentType("application/octet-stream").header("Cache-Control", "no-store").result(data);
+            }
+        });
         app.get("/api/deck/{n}/beats", ctx -> {
             var beats = hub.beats(Integer.parseInt(ctx.pathParam("n")));
             if (beats == null) {

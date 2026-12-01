@@ -22,7 +22,8 @@ import java.util.concurrent.TimeUnit;
  * <li>{@code tempo} about 30 times a second: tempo and a running beat counter of the master deck (whole number = beat);</li>
  * <li>{@code deck} at once on a change, otherwise twice a second; {@code gone} when a deck goes away;</li>
  * <li>{@code event}: a new track on air, phrase changes and warnings before them ({@code next}), hot cues, loops;</li>
- * <li>{@code wave} about 30 times a second: bass, mids and highs of the master deck at the play position;</li>
+ * <li>{@code wave} about 30 times a second: bass, mids and highs of the master deck at the play position (rekordbox
+ * tracks with 3-band analysis: its real bands, ADR-047; otherwise from the detail waveform's colours or layers);</li>
  * <li>{@code mixer} about 10 times a second when faders are known.</li>
  * </ul>
  * The VJ program may send {@code {"t":"vj","scene":"Drop",...}}; LJ Link shows the connection and the scene.
@@ -507,22 +508,34 @@ final class VjLink {
         double bass;
         double mid;
         double high;
+        RekordboxWaveform.Tags rb = d.rb;
+        byte[] pwv7 = rb == null ? null : rb.pwv7();
         byte[] detail = d.detail;
-        if (detail != null && detail.length >= 4) {
-            int frames = detail.length / 4;
-            int from = (int) Math.max(0, (pos - TICK_MS) * 150 / 1000);
-            int to = (int) Math.min(frames - 1, pos * 150 / 1000);
-            if (from > to) {
-                from = to;
+        if (pwv7 != null && pwv7.length >= 3) {
+            // Rekordbox tracks with 3-band analysis: the real bands (ADR-047).
+            int[] window = frames(pwv7.length / 3, pos);
+            if (window == null) {
+                return null;
             }
-            if (to < 0) {
+            bass = 0;
+            mid = 0;
+            high = 0;
+            for (int f = window[0]; f <= window[1]; f++) {
+                double[] b = RekordboxWaveform.bands(pwv7, f);
+                bass = Math.max(bass, b[0]);
+                mid = Math.max(mid, b[1]);
+                high = Math.max(high, b[2]);
+            }
+        } else if (detail != null && detail.length >= 4) {
+            int[] window = frames(detail.length / 4, pos);
+            if (window == null) {
                 return null;
             }
             bass = 0;
             mid = 0;
             high = 0;
             boolean threeBand = "threeband".equals(d.detailStyle);
-            for (int f = from; f <= to; f++) { // the strongest frame since the last message, so no kick is missed
+            for (int f = window[0]; f <= window[1]; f++) { // the strongest frame since the last message, so no kick is missed
                 double[] b = bands(detail, f, threeBand);
                 bass = Math.max(bass, b[0]);
                 mid = Math.max(mid, b[1]);
@@ -554,6 +567,19 @@ final class VjLink {
         w.put("mid", round(clamp(mid), 3));
         w.put("high", round(clamp(high), 3));
         return w;
+    }
+
+    /** The detail frames (150 a second) since the last message up to {@code pos}, as {from, to}; null when none. */
+    static int[] frames(int frames, long pos) {
+        int from = (int) Math.max(0, (pos - TICK_MS) * 150 / 1000);
+        int to = (int) Math.min(frames - 1, pos * 150 / 1000);
+        if (from > to) {
+            from = to;
+        }
+        if (to < 0) {
+            return null;
+        }
+        return new int[] {from, to};
     }
 
     /** One waveform entry as bass, mids, highs: three-band entries are the three heights; colour entries are the height

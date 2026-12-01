@@ -83,6 +83,7 @@ class ControlGuardTest {
     @Test
     void readOnlyRoutesForTabletsStayOpen() {
         for (String open : new String[] {"/api/ping", "/api/version", "/api/info", "/api/deck/1/waveform", "/api/deck/2/info",
+                "/api/deck/1/wave/detail", "/api/deck/1/wave/overview",
                 "/ws", "/vjlink", "/", "/index.html", "/legal/index.html"}) {
             assertFalse(ControlGuard.isGuarded(open), open);
         }

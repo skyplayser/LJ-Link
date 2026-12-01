@@ -200,7 +200,9 @@ Oben rechts im Menü (☰) und in der Werkzeugleiste:
 
 - **Zoom** (− und +): wie viele Sekunden der oberen Waveform sichtbar sind.
 - **VIEW:** wechselt zwischen *beide Waveforms*, *nur Detail* und *nur Übersicht*.
-- **Waveform-Farben:** RGB (wie am Player) oder klassisch Blau.
+- **Waveform-Farben:** Blau (klassisch), RGB (Bässe rot, Mitten grün, Höhen blau) oder 3-Band (Bässe blau, Mitten orange,
+  Höhen weiß; Tracks ohne 3-Band-Analyse erscheinen in RGB). Gilt für rekordbox-Tracks; Denon, Serato und die Demo sehen aus
+  wie bisher, bei ihnen wirkt 3-Band wie RGB.
 - **Anzeige:** **Tag** oder **Nacht**.
 - **Sprache:** Englisch (Standard) oder Deutsch. Die Wahl gilt für diesen Browser; das Menü des Programm-Symbols folgt der Sprache, die am Computer selbst eingestellt ist.
 - **Vollbild** für den Einsatz am Pult.

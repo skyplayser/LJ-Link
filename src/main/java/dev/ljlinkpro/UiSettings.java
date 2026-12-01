@@ -35,7 +35,7 @@ final class UiSettings {
             return out;
         }
         intIn(in, out, "zoom", 4, 40);
-        oneOf(in, out, "mode", List.of("rgb", "blue"));
+        oneOf(in, out, "mode", List.of("rgb", "blue", "3band"));
         oneOf(in, out, "theme", List.of("night", "day"));
         oneOf(in, out, "view", List.of("both", "detail", "overview"));
         for (String b : List.of("keepAwake", "intro", "clock")) {

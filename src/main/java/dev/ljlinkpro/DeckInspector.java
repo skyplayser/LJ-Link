@@ -56,7 +56,8 @@ final class DeckInspector {
         }
     }
 
-    static List<Map<String, Object>> sections(int n) {
+    /** {@code rb}: the waveform tags LJ Link keeps for this deck (ADR-047), null when none. */
+    static List<Map<String, Object>> sections(int n, RekordboxWaveform.Tags rb) {
         List<Section> out = new ArrayList<>();
         DeviceAnnouncement ann = null;
         try {
@@ -84,7 +85,7 @@ final class DeckInspector {
             safe(out, () -> track(n, s));
             safe(out, () -> position(n, s));
             safe(out, () -> cues(n));
-            safe(out, () -> data(n));
+            safe(out, () -> data(n, rb));
         } else if (update instanceof MixerStatus m) {
             out.add(new Section("Mixer")
                     .row("Tempo master", yn(m.isTempoMaster()))
@@ -280,7 +281,7 @@ final class DeckInspector {
         return sec;
     }
 
-    private static Section data(int n) {
+    private static Section data(int n, RekordboxWaveform.Tags rb) {
         Section sec = new Section("Analysis data");
         WaveformPreview pv = WaveformFinder.getInstance().isRunning() ? WaveformFinder.getInstance().getLatestPreviewFor(n) : null;
         WaveformDetail dt = WaveformFinder.getInstance().isRunning() ? WaveformFinder.getInstance().getLatestDetailFor(n) : null;
@@ -289,6 +290,7 @@ final class DeckInspector {
         sec.row("Waveform preview", pv == null ? "not available" : pv.style + ", " + pv.segmentCount + " segments");
         sec.row("Detail waveform", dt == null ? "not available" : dt.style + ", " + dt.getFrameCount() + " Frames, "
                 + time(dt.getTotalTime()));
+        sec.row("Waveform tags", rb == null ? "none" : rb.describe());
         sec.row("Beat grid", grid == null ? "not available" : grid.beatCount + " beats");
         sec.row("Cover", art == null ? "not available" : art.getRawBytes().remaining() / 1024 + " kB");
         return sec;

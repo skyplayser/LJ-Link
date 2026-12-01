@@ -77,6 +77,22 @@ class UiSettingsTest {
     }
 
     @Test
+    void everyWaveformColourOfThePageIsKept() throws IOException {
+        for (String mode : new String[] {"blue", "rgb", "3band"}) {
+            assertEquals(mode, UiSettings.clean(Hub.JSON.readTree("{\"mode\":\"" + mode + "\"}")).path("mode").asText(), mode);
+        }
+        for (String other : new String[] {"3-band", "threeband", "RGB", ""}) {
+            assertFalse(UiSettings.clean(Hub.JSON.readTree("{\"mode\":\"" + other + "\"}")).has("mode"), other);
+        }
+        // Whatever the page offers must survive the computer's copy (ADR-045).
+        for (String button : WaveformWebTest.modeButtons()) {
+            assertEquals(button, UiSettings.clean(Hub.JSON.readTree("{\"mode\":\"" + button + "\"}")).path("mode").asText(), button);
+        }
+        assertEquals("rgb", UiSettings.DEFAULTS.get("mode"));
+        assertTrue(KeepAwakeWebTest.resource("app.js").contains("const DEFAULTS = { zoom: 12, mode: \"rgb\","));
+    }
+
+    @Test
     void tabletsMayReadButNotChange() throws IOException {
         app = Javalin.create(c -> c.showJavalinBanner = false);
         ControlGuard.install(app);

@@ -1222,6 +1222,9 @@ function createDeck(n) {
     n, el, data: null, pos: -1, posAt: 0,
     wave: null, waveVersion: -1, waveLoading: false, cache: null,
     detail: null, detailVersion: -1, detailLoading: false, artVersion: -1,
+    // Rekordbox data drawn by the page (ADR-047): per part the data and the mode, version (and width) it was asked for.
+    rbT: -1, rbDetail: null, rbDetailMode: null, rbDetailV: -1, rbDetailLoading: false,
+    rbOver: null, rbOverMode: null, rbOverV: -1, rbOverW: 0, rbOverLoading: false,
     shown: {}, beatT: null, beatB: null, beatVersion: -1, beatLoading: false,
     q: (sel) => el.querySelector(sel),
   };
@@ -1402,7 +1405,17 @@ function updateDeck(m) {
     img.hidden = false;
   } else { img.hidden = true; d.artVersion = -1; }
 
-  if (!m.hasTrack || m.hasDetail || m.hasWaveform) setWaveMsg(d, "");
+  // Rekordbox data (ADR-047): another track drops what was drawn at once; drawDetail/drawOverview load the new data.
+  const rbT = m.rb ? m.rb.t : -1;
+  if (rbT !== d.rbT) {
+    d.rbT = rbT;
+    d.rbDetail = null; d.rbDetailV = -1;
+    d.rbOver = null; d.rbOverV = -1;
+  }
+  if (!m.rb || !m.rb.detail) { d.rbDetail = null; d.rbDetailV = -1; }
+  if (!m.rb || !m.rb.overview) { d.rbOver = null; d.rbOverV = -1; }
+
+  if (!m.hasTrack || m.hasDetail || m.hasWaveform || (m.rb && (m.rb.detail || m.rb.overview))) setWaveMsg(d, "");
   else if (m.noWaveform) setWaveMsg(d, t("No waveform found for this track"));
   else if (m.metaHint === "xdj-az") setWaveMsg(d, t("XDJ-AZ: title and waveform are not arriving. In a user report they arrived when the USB stick also had the older rekordbox database (rekordbox had added it automatically; if it is missing, export the stick again). Alpha."), t("Help"), WIKI_XDJ_AZ);
   else if (m.metaHint === "onelibrary") setWaveMsg(d, t("Title and waveform from this player are not supported yet: LJ Link cannot read the newer OneLibrary format of this model (Alpha). BPM, time and beats still work."), t("Help"));
@@ -1447,11 +1460,43 @@ async function loadData(d, kind, version) {
   d[loadingKey] = false;
 }
 
+/**
+ * Loads the server's decoding of a rekordbox track (ADR-047): part "detail" (4 bytes per entry) or "overview" (8 bytes
+ * per column, pooled for the canvas width w). One request per part at a time. The mode, version and width asked for are
+ * kept with every answer, so the frame loop asks again only when one of them changes; a 404 keeps null, and the page
+ * draws the legacy data instead. An answer for a track that is no longer loaded is dropped.
+ */
+async function loadRb(d, part, mode, v, w) {
+  const key = part === "detail" ? "rbDetail" : "rbOver";
+  if (d[key + "Loading"]) return;
+  d[key + "Loading"] = true;
+  const track = d.rbT;
+  d[key + "Mode"] = mode;
+  d[key + "V"] = v;
+  if (part === "overview") d.rbOverW = w;
+  try {
+    const r = await fetch("/api/deck/" + d.n + "/wave/" + part + "?mode=" + encodeURIComponent(mode) + "&v=" + v
+      + (part === "overview" ? "&w=" + w : ""));
+    const b = r.ok ? new Uint8Array(await r.arrayBuffer()) : null;
+    if (d.rbT === track) d[key] = b && b.length >= 4 ? { kind: b[0], e: b.subarray(4) } : null;
+  } catch (e) {
+    // Network error: ask again in a moment.
+    setTimeout(() => { if (d[key + "V"] === v) d[key + "V"] = -1; }, 2000);
+  }
+  d[key + "Loading"] = false;
+}
+
 /* ---------- Drawing (60 fps) ---------- */
 
 // Colors as on the CDJs: three-band layers (low blue, mid amber, high white), orange loops, red memory cues.
 const BAND = { low: "rgb(32,83,217)", mid: "rgb(242,170,60)", high: "rgb(255,255,255)" };
 const BAND_BLUE = { low: "rgb(30,80,208)", mid: "rgb(74,138,255)", high: "rgb(207,230,255)" };
+// Rekordbox tracks are decoded on the server (ADR-047): byte 0 of /wave/detail and /wave/overview is the kind.
+const RB_BLUE = 1, RB_RGB = 2, RB_3BAND = 3;
+// 3-band detail: a pixel's colour is the set of bands that reach it, index = low | mid << 1 | high << 2.
+const SET_COLORS = [null, "#0055e1", "#ffa600", "#b4690a", "#ffffff", "#d2dcfa", "#fff0d7", "#f5ebd7"];
+// 3-band overview: the stack from the outside in (whole stack white, low + mid amber, low blue).
+const STACK_COLORS = { low: "#0055e1", mid: "#ffa600", high: "#ffffff" };
 const LOOP_FILL = "rgba(255,140,0,0.38)";
 const LOOP_ACTIVE_FILL = "rgba(255,150,0,0.62)";
 const LOOP_EDGE = "#ff8c00";
@@ -1515,13 +1560,29 @@ function currentPos(d) {
   return d.cur == null ? -1 : d.cur;
 }
 
+/** CSS colour strings, made once per colour: the frame loop must not build a string per pixel column. */
+const cssCache = new Map();
+function css(r, g, b) {
+  const key = (r << 16) | (g << 8) | b;
+  let s = cssCache.get(key);
+  if (s === undefined) {
+    if (cssCache.size > 4096) cssCache.clear();
+    s = "rgb(" + r + "," + g + "," + b + ")";
+    cssCache.set(key, s);
+  }
+  return s;
+}
+
+/** The classic blue look of the legacy data, by height 0..255. */
+const BLUE_GRADIENT = Array.from({ length: 256 }, (_, v) => {
+  const t = v / 255;
+  return "rgb(" + Math.round(30 + t * 150) + "," + Math.round(70 + t * 160) + "," + Math.round(200 + t * 55) + ")";
+});
+
 /** Bar color for a "color" style entry: RGB as sent by the player, or the classic blue look from the height. */
 function barColor(arr, i) {
-  if (settings.mode === "blue") {
-    const t = arr[i] / 255;
-    return `rgb(${Math.round(30 + t * 150)},${Math.round(70 + t * 160)},${Math.round(200 + t * 55)})`;
-  }
-  return `rgb(${arr[i + 1]},${arr[i + 2]},${arr[i + 3]})`;
+  if (settings.mode === "blue") return BLUE_GRADIENT[arr[i]];
+  return css(arr[i + 1], arr[i + 2], arr[i + 3]);
 }
 
 function bandColors() {
@@ -1583,12 +1644,22 @@ function firstBeatAtOrAfter(times, t) {
   return lo;
 }
 
-/** Scrolling detail waveform with the playhead a quarter in; the part already played is dimmed. */
+/**
+ * Scrolling detail waveform with the playhead a quarter in; the part already played is dimmed. Rekordbox tracks are
+ * drawn from the server's decoding (ADR-047), per pixel column: RGB the tallest entry in its colour (the first on a
+ * tie), BLUE the tallest height in the colour of the column's first entry, 3-BAND each band's maximum, every pixel in the
+ * colour of the set of bands that reach it. Other sources (and rekordbox decks until that data is here) use the legacy
+ * 4-byte data.
+ */
 function drawDetail(d, pos) {
   const { w, h, dpr, ctx } = fitCanvas(d.cDetail);
   ctx.clearRect(0, 0, w, h);
-  if (!d.detail || pos < 0) return;
-  const n = d.detail.length / 4;
+  const rb = d.data && d.data.rb;
+  if (rb && rb.detail && (d.rbDetailMode !== settings.mode || d.rbDetailV !== rb.dv)) loadRb(d, "detail", settings.mode, rb.dv);
+  const rbd = d.rbDetail;
+  const src = rbd ? rbd.e : d.detail;
+  if (!src || pos < 0) return;
+  const n = src.length / 4;
   const layered = d.data.detailStyle === "threeband";
   const bands = bandColors();
   const center = (pos / 1000) * FRAMES_PER_SECOND;
@@ -1608,8 +1679,42 @@ function drawDetail(d, pos) {
     const from = Math.max(0, Math.floor(start));
     const to = Math.min(n - 1, Math.max(from, Math.floor(start + framesPerPx - 1e-6)));
     if (to < 0 || from >= n) continue;
-    ctx.globalAlpha = x < headX ? 0.5 : 1;
-    if (layered) {
+    // Legacy data keeps its look: the played part at half opacity, column by column.
+    if (!rbd) ctx.globalAlpha = x < headX ? 0.5 : 1;
+    if (rbd) {
+      if (rbd.kind === RB_3BAND) {
+        let ql = 0, qm = 0, qh = 0;
+        for (let f = from; f <= to; f++) {
+          const b = f * 4;
+          if (src[b] > ql) ql = src[b];
+          if (src[b + 1] > qm) qm = src[b + 1];
+          if (src[b + 2] > qh) qh = src[b + 2];
+        }
+        // Every band at least 1 px where there is data; from the outside in, each level in the colour of the bands
+        // that reach it (3 rects per column). Each level is one of the three heights itself (min/max only, no sum):
+        // the comparisons below must be exact, or a ring gets the colour of the wrong set of bands.
+        const hl = Math.max(1, (ql / 31) * amp), hm = Math.max(1, (qm / 31) * amp), hh = Math.max(1, (qh / 31) * amp);
+        const top = Math.max(hl, hm, hh), low = Math.min(hl, hm, hh);
+        const med = Math.max(Math.min(hl, hm), Math.min(Math.max(hl, hm), hh));
+        ctx.fillStyle = SET_COLORS[(hl >= top ? 1 : 0) | (hm >= top ? 2 : 0) | (hh >= top ? 4 : 0)];
+        ctx.fillRect(x, mid - top, 1, top * 2);
+        ctx.fillStyle = SET_COLORS[(hl >= med ? 1 : 0) | (hm >= med ? 2 : 0) | (hh >= med ? 4 : 0)];
+        ctx.fillRect(x, mid - med, 1, med * 2);
+        ctx.fillStyle = SET_COLORS[7];
+        ctx.fillRect(x, mid - low, 1, low * 2);
+      } else {
+        let best = from, bestH = -1;
+        for (let f = from; f <= to; f++) {
+          const hv = src[f * 4];
+          if (hv > bestH) { bestH = hv; best = f; }
+        }
+        // BLUE takes the colour of the column's first entry, RGB the one of the tallest.
+        const c = (rbd.kind === RB_RGB ? best : from) * 4;
+        const bar = (bestH / 31) * amp;
+        ctx.fillStyle = css(src[c + 1], src[c + 2], src[c + 3]);
+        ctx.fillRect(x, mid - bar, 1, Math.max(1, bar * 2));
+      }
+    } else if (layered) {
       let lo = 0, mi = 0, hi = 0;
       for (let f = from; f <= to; f++) {
         if (d.detail[f * 4] > lo) lo = d.detail[f * 4];
@@ -1633,6 +1738,13 @@ function drawDetail(d, pos) {
     }
   }
   ctx.globalAlpha = 1;
+  // Rekordbox data: the part already played at half opacity in one step, so nested bars keep their exact colours.
+  if (rbd && headX > 0) {
+    ctx.globalCompositeOperation = "destination-out";
+    ctx.fillStyle = "rgba(0,0,0,0.5)";
+    ctx.fillRect(0, 0, headX, h);
+    ctx.globalCompositeOperation = "source-over";
+  }
 
   // Loops: the waveform inside a loop turns orange, the active loop a bit brighter (as on the CDJ).
   ctx.globalCompositeOperation = "source-atop";
@@ -1708,35 +1820,47 @@ function drawDetail(d, pos) {
   }
 }
 
-/** Whole-track overview with loops and cue markers on top; the part already played is dimmed. */
+/**
+ * Whole-track overview with loops and cue markers on top; the part already played is dimmed. Rekordbox tracks come
+ * pooled per pixel column from the server (ADR-047); other sources use the legacy data, one entry per column.
+ */
 function drawOverview(d, pos) {
   const { w, h, dpr, ctx } = fitCanvas(d.cOver);
   ctx.clearRect(0, 0, w, h);
-  if (!d.wave) return;
+  const rb = d.data && d.data.rb;
+  if (rb && rb.overview && (d.rbOverMode !== settings.mode || d.rbOverV !== rb.ov || d.rbOverW !== w)) {
+    loadRb(d, "overview", settings.mode, rb.ov, w);
+  }
+  if (!d.wave && !d.rbOver) return;
   const top = Math.round(OVERVIEW_TOP * dpr);
   const wh = Math.max(2, h - top - Math.round(OVERVIEW_BOTTOM * dpr));
   const layered = d.data.previewStyle === "threeband";
-  if (!d.cache || d.cache.width !== w || d.cache.height !== h || d.cache.mode !== settings.mode) {
+  if (!d.cache || d.cache.width !== w || d.cache.height !== h || d.cache.mode !== settings.mode || d.cache.rb !== d.rbOver) {
     const off = document.createElement("canvas");
     off.width = w; off.height = h;
     off.mode = settings.mode;
+    off.rb = d.rbOver;
     const o = off.getContext("2d");
-    const n = d.wave.length / 4;
-    const bands = bandColors();
-    const half = wh / 2 - 1;
-    for (let x = 0; x < w; x++) {
-      const i = Math.min(n - 1, Math.floor((x / w) * n)) * 4;
-      if (layered) {
-        // Cumulative heights, painted from the outermost (everything) to the innermost (low).
-        for (const [v, color] of [[d.wave[i + 2], bands.high], [d.wave[i + 1], bands.mid], [d.wave[i], bands.low]]) {
-          const bar = (v / 255) * half;
-          o.fillStyle = color;
+    if (d.rbOver) {
+      paintRbOverview(o, d.rbOver, w, top, wh);
+    } else {
+      const n = d.wave.length / 4;
+      const bands = bandColors();
+      const half = wh / 2 - 1;
+      for (let x = 0; x < w; x++) {
+        const i = Math.min(n - 1, Math.floor((x / w) * n)) * 4;
+        if (layered) {
+          // Cumulative heights, painted from the outermost (everything) to the innermost (low).
+          for (const [v, color] of [[d.wave[i + 2], bands.high], [d.wave[i + 1], bands.mid], [d.wave[i], bands.low]]) {
+            const bar = (v / 255) * half;
+            o.fillStyle = color;
+            o.fillRect(x, top + wh / 2 - bar, 1, Math.max(1, bar * 2));
+          }
+        } else {
+          const bar = (d.wave[i] / 255) * half;
+          o.fillStyle = barColor(d.wave, i);
           o.fillRect(x, top + wh / 2 - bar, 1, Math.max(1, bar * 2));
         }
-      } else {
-        const bar = (d.wave[i] / 255) * half;
-        o.fillStyle = barColor(d.wave, i);
-        o.fillRect(x, top + wh / 2 - bar, 1, Math.max(1, bar * 2));
       }
     }
     d.cache = off;
@@ -1761,6 +1885,45 @@ function drawOverview(d, pos) {
     }
   }
   if (dur > 0 && pos >= 0) drawOverviewPlayhead(ctx, px, h, dpr);
+}
+
+/**
+ * The pooled rekordbox overview, mirrored around the centre line. Kinds BLUE and RGB: the back layer (75 % colour)
+ * and inside it the front layer, heights 0..40. 3-BAND: the stack from the outside in, heights 0..255; every layer is
+ * at least 1 px, so the centre line is blue. A canvas of another width stretches the columns until its own arrive.
+ */
+function paintRbOverview(o, rbo, w, top, wh) {
+  const e = rbo.e;
+  const cols = Math.floor(e.length / 8);
+  const cy = top + wh / 2;
+  const half = wh / 2 - 1;
+  for (let k = 0; k < cols; k++) {
+    const x0 = Math.floor((k * w) / cols);
+    const cw = Math.max(1, Math.floor(((k + 1) * w) / cols) - x0);
+    const b = k * 8;
+    if (rbo.kind === RB_3BAND) {
+      let bar = (e[b] / 255) * half;
+      o.fillStyle = STACK_COLORS.high;
+      o.fillRect(x0, cy - bar, cw, Math.max(1, bar * 2));
+      bar = (e[b + 1] / 255) * half;
+      o.fillStyle = STACK_COLORS.mid;
+      o.fillRect(x0, cy - bar, cw, Math.max(1, bar * 2));
+      bar = (e[b + 2] / 255) * half;
+      o.fillStyle = STACK_COLORS.low;
+      o.fillRect(x0, cy - bar, cw, Math.max(1, bar * 2));
+    } else {
+      if (e[b] > 0) {
+        const bar = (e[b] / 40) * half;
+        o.fillStyle = css(e[b + 2], e[b + 3], e[b + 4]);
+        o.fillRect(x0, cy - bar, cw, Math.max(1, bar * 2));
+      }
+      if (e[b + 1] > 0) {
+        const bar = (e[b + 1] / 40) * half;
+        o.fillStyle = css(e[b + 5], e[b + 6], e[b + 7]);
+        o.fillRect(x0, cy - bar, cw, Math.max(1, bar * 2));
+      }
+    }
+  }
 }
 
 /** Position marker of the whole-track waveform: a red line, 4 px wide with a dark edge, over the full height (above
