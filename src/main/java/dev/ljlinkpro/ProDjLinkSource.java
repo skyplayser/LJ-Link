@@ -998,6 +998,9 @@ final class ProDjLinkSource implements DeckSource {
     }
 
     private void fetchWaveTags(int player, DataReference ref) {
+        if (!awaitTagFinder(player, ref)) {
+            return;
+        }
         for (RekordboxWaveform.Tag tag : List.of(RekordboxWaveform.Tag.PWV7, RekordboxWaveform.Tag.PWV6, RekordboxWaveform.Tag.PWV3)) {
             if (stopped || !isCurrent(player, ref)) {
                 return;
@@ -1015,6 +1018,30 @@ final class ProDjLinkSource implements DeckSource {
                 return;
             }
         }
+    }
+
+    /** How long a fetch waits for AnalysisTagFinder to run (it starts a moment after MetadataFinder, see joinLocked). */
+    private static final long TAG_FINDER_WAIT_MS = 5000;
+
+    /**
+     * True once AnalysisTagFinder runs. MetadataFinder starts first, so the tracks already loaded when LJ Link joins may
+     * ask a moment too early; without waiting, their tags would be missing until they are loaded again. False when the
+     * source stops, the track is gone, or the finder did not start in time (its start failure is logged in joinLocked).
+     */
+    private boolean awaitTagFinder(int player, DataReference ref) {
+        long until = System.currentTimeMillis() + TAG_FINDER_WAIT_MS;
+        while (!AnalysisTagFinder.getInstance().isRunning()) {
+            if (stopped || !isCurrent(player, ref) || System.currentTimeMillis() > until) {
+                return false;
+            }
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt(); // shutdownNow() in stop()
+                return false;
+            }
+        }
+        return true;
     }
 
     /** Hot cues (A-H, hot &gt; 0) and memory points (hot == 0) with their time in ms and an optional color. */
