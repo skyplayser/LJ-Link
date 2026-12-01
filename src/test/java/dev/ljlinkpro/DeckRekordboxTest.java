@@ -37,15 +37,33 @@ class DeckRekordboxTest {
     void tagsOfAnotherTrackAreIgnored() {
         Deck d = new Deck(1);
         d.rekordboxTrack("a");
-        int v = d.rbVersion;
+        int dv = d.rbDetailVersion;
+        int ov = d.rbOverviewVersion;
         d.putRekordboxTag("old", RekordboxWaveform.Tag.PWV7, PWV7);
         d.putRekordboxTag(null, RekordboxWaveform.Tag.PWV7, PWV7);
         assertNull(d.rb);
-        assertEquals(v, d.rbVersion);
+        assertEquals(dv, d.rbDetailVersion);
         d.putRekordboxTag("a", RekordboxWaveform.Tag.PWV4, PWV4);
-        assertEquals(v + 1, d.rbVersion);
+        assertEquals(ov + 1, d.rbOverviewVersion);
+        assertEquals(dv, d.rbDetailVersion, "an overview tag does not make the page load the detail again");
         assertTrue(d.rb.hasOverview());
         assertFalse(d.rb.hasDetail());
+    }
+
+    @Test
+    void eachTagRaisesTheVersionOfItsPart() {
+        Deck d = new Deck(1);
+        d.rekordboxTrack("a");
+        int dv = d.rbDetailVersion;
+        int ov = d.rbOverviewVersion;
+        for (RekordboxWaveform.Tag t : RekordboxWaveform.Tag.values()) {
+            d.putRekordboxTag("a", t, new byte[t.size]);
+        }
+        assertEquals(dv + 3, d.rbDetailVersion, "PWV3, PWV5, PWV7");
+        assertEquals(ov + 2, d.rbOverviewVersion, "PWV4, PWV6");
+        d.rekordboxTrack("b");
+        assertEquals(dv + 4, d.rbDetailVersion, "another track: both parts again");
+        assertEquals(ov + 3, d.rbOverviewVersion);
     }
 
     @Test
@@ -53,12 +71,17 @@ class DeckRekordboxTest {
         Deck d = new Deck(1);
         d.rekordboxTrack("a");
         d.putRekordboxTag("a", RekordboxWaveform.Tag.PWV4, PWV4);
-        int v = d.rbVersion;
+        d.putRekordboxTag("a", RekordboxWaveform.Tag.PWV7, PWV7);
+        int dv = d.rbDetailVersion;
+        int ov = d.rbOverviewVersion;
         d.dropRekordboxTag(RekordboxWaveform.Tag.PWV5);
-        assertEquals(v, d.rbVersion, "nothing to drop");
+        assertEquals(dv, d.rbDetailVersion, "nothing to drop");
         d.dropRekordboxTag(RekordboxWaveform.Tag.PWV4);
-        assertEquals(v + 1, d.rbVersion);
+        assertEquals(ov + 1, d.rbOverviewVersion);
+        assertEquals(dv, d.rbDetailVersion);
         assertNull(d.rb.pwv4());
+        d.dropRekordboxTag(RekordboxWaveform.Tag.PWV7);
+        assertEquals(dv + 1, d.rbDetailVersion);
     }
 
     @Test
@@ -83,10 +106,11 @@ class DeckRekordboxTest {
         Map<?, ?> rb = (Map<?, ?>) d.toJson(false).get("rb");
         assertNotNull(rb);
         assertEquals(d.rbTrack, rb.get("t"));
-        assertEquals(d.rbVersion, rb.get("v"));
+        assertEquals(d.rbDetailVersion, rb.get("dv"));
+        assertEquals(d.rbOverviewVersion, rb.get("ov"));
         assertEquals(true, rb.get("detail"));
         assertEquals(false, rb.get("overview"));
-        assertEquals(java.util.List.of("t", "v", "detail", "overview"), java.util.List.copyOf(rb.keySet()));
+        assertEquals(java.util.List.of("t", "dv", "ov", "detail", "overview"), java.util.List.copyOf(rb.keySet()));
     }
 
     @Test

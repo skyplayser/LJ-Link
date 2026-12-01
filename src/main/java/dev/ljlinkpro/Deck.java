@@ -224,8 +224,10 @@ final class Deck {
     volatile byte[] detail;
     /** Raw waveform tags of the loaded rekordbox track (ADR-047), null when none have arrived (yet). */
     volatile RekordboxWaveform.Tags rb;
-    /** Raised on every change of {@link #rb}, so the page fetches the drawn data again. */
-    volatile int rbVersion;
+    /** Raised on every change of the detail tags of {@link #rb} (PWV3, PWV5, PWV7), so the page fetches its detail again. */
+    volatile int rbDetailVersion;
+    /** Raised on every change of the overview tags of {@link #rb} (PWV4, PWV6), so the page fetches its overview again. */
+    volatile int rbOverviewVersion;
     /** Raised when the rekordbox track changes, so the page drops the data of the previous one at once. */
     volatile int rbTrack;
     /** The track {@link #rb} belongs to (a beat-link DataReference); guarded by this. */
@@ -275,7 +277,8 @@ final class Deck {
         rbRef = ref;
         rb = null;
         rbTrack++;
-        rbVersion++;
+        rbDetailVersion++;
+        rbOverviewVersion++;
         return ref != null;
     }
 
@@ -285,7 +288,7 @@ final class Deck {
             return;
         }
         rb = (rb == null ? RekordboxWaveform.Tags.EMPTY : rb).with(tag, entries);
-        rbVersion++;
+        rekordboxChanged(tag);
     }
 
     /** Drops one tag (its source has no such data any more). */
@@ -295,7 +298,16 @@ final class Deck {
             return;
         }
         rb = t.with(tag, null);
-        rbVersion++;
+        rekordboxChanged(tag);
+    }
+
+    /** Only the part the tag belongs to is fetched again: a new overview tag does not reload the (larger) detail. */
+    private void rekordboxChanged(RekordboxWaveform.Tag tag) {
+        if (tag.detail()) {
+            rbDetailVersion++;
+        } else {
+            rbOverviewVersion++;
+        }
     }
 
     /** Stores a new position sample; velocity is estimated from the previous sample. */
@@ -441,7 +453,8 @@ final class Deck {
         } else {
             Map<String, Object> r = new LinkedHashMap<>();
             r.put("t", rbTrack);
-            r.put("v", rbVersion);
+            r.put("dv", rbDetailVersion);
+            r.put("ov", rbOverviewVersion);
             r.put("detail", tags.hasDetail());
             r.put("overview", tags.hasOverview());
             m.put("rb", r);

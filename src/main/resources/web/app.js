@@ -1655,7 +1655,7 @@ function drawDetail(d, pos) {
   const { w, h, dpr, ctx } = fitCanvas(d.cDetail);
   ctx.clearRect(0, 0, w, h);
   const rb = d.data && d.data.rb;
-  if (rb && rb.detail && (d.rbDetailMode !== settings.mode || d.rbDetailV !== rb.v)) loadRb(d, "detail", settings.mode, rb.v);
+  if (rb && rb.detail && (d.rbDetailMode !== settings.mode || d.rbDetailV !== rb.dv)) loadRb(d, "detail", settings.mode, rb.dv);
   const rbd = d.rbDetail;
   const src = rbd ? rbd.e : d.detail;
   if (!src || pos < 0) return;
@@ -1823,8 +1823,8 @@ function drawOverview(d, pos) {
   const { w, h, dpr, ctx } = fitCanvas(d.cOver);
   ctx.clearRect(0, 0, w, h);
   const rb = d.data && d.data.rb;
-  if (rb && rb.overview && (d.rbOverMode !== settings.mode || d.rbOverV !== rb.v || d.rbOverW !== w)) {
-    loadRb(d, "overview", settings.mode, rb.v, w);
+  if (rb && rb.overview && (d.rbOverMode !== settings.mode || d.rbOverV !== rb.ov || d.rbOverW !== w)) {
+    loadRb(d, "overview", settings.mode, rb.ov, w);
   }
   if (!d.wave && !d.rbOver) return;
   const top = Math.round(OVERVIEW_TOP * dpr);

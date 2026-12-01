@@ -69,8 +69,10 @@ class WaveformWebTest {
         assertFalse(detail.contains("rgb(${"), "no colour string built per pixel column");
         assertFalse(detail.contains("globalAlpha = x <"), "the played part is dimmed in one step");
         assertTrue(detail.contains("destination-out"));
+        assertTrue(detail.contains("d.rbDetailV !== rb.dv"), "the detail is loaded again only when a detail tag changes");
         String overview = function(app, "drawOverview");
         assertTrue(overview.contains("paintRbOverview(") && overview.contains("d.rbOverW !== w"), "pooled per canvas width");
+        assertTrue(overview.contains("d.rbOverV !== rb.ov"), "the overview is loaded again only when an overview tag changes");
         assertTrue(overview.contains("d.data.previewStyle === \"threeband\""), "the legacy overview stays");
         assertFalse(function(app, "paintRbOverview").contains("rgb(${"));
         assertFalse(function(app, "barColor").contains("rgb(${"));

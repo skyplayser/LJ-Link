@@ -50,6 +50,11 @@ final class RekordboxWaveform {
             this.file = file;
             this.size = size;
         }
+
+        /** True for the tags of the detail waveform (PWV3, PWV5, PWV7), false for those of the overview (PWV4, PWV6). */
+        boolean detail() {
+            return this == PWV3 || this == PWV5 || this == PWV7;
+        }
     }
 
     /** The raw entries of each tag of one track (whole entries only), or null where a tag is missing. */
