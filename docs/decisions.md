@@ -274,7 +274,7 @@ track-change events and only sends decks on a change. So LJ Link gets its own re
 
 ## ADR-024: Browser sending decoupled, `pos` with server time, bridged position gaps
 Status: Alpha (2026-11-10), for 1.7.7. Tested against the demo and with an artificially hanging client only; real
-players and the reported long-running delay (Discord, jnsp) are not reproduced. Background: `docs/handoffs/2026-11-10-waveform-verzoegerung-support.md`.
+players and the reported long-running delay (Discord support case) are not reproduced. Background: `docs/handoffs/2026-11-10-waveform-verzoegerung-support.md`.
 
 - **One sender per browser.** `Hub` used to send on its single ticker thread, and Javalin 6.7's `WsContext.send` blocks
   (Jetty `sendString`), so one slow or sleeping browser (iPad in Wi-Fi, throttled tab) delayed every other browser and
@@ -837,3 +837,83 @@ Specification: LJL Link `docs/protocol.md`, section "Approval without club.json"
 - Alpha: unit tests (format, 16 KB, forbidden content, device names, the cases of the launcher's
   `tests/diagnose.test.ts`, atomic writing, unwritable folder, throttling, path) and a test
   instance in demo mode; the launcher side (reading, showing) is not yet tested together with LJ Link.
+
+## ADR-047: One-beat lag of beat-link's TimeFinder corrected; reverse direction in the deck speed (Alpha)
+Status: Alpha (2026-12-26). Support case (Instagram, about 19 Dec 2026): "the timeline is not always exactly in sync with
+the CDJs, a bit off; with the next song it is right again". Player model, version and diagnostics unknown. Not tested
+on hardware; background in `docs/handoffs/2026-12-26-timeline-versatz.md`.
+
+- **Cause found in beat-link 8.0.0 (unchanged on its main branch).** For players without precise positions (NXS2 and
+  older, everything but the CDJ-3000) `TimeFinder` carries the position on with the pitch between packets and only
+  corrects it against the status beat number when it is two beats or more off; after such a jump, when it first sees
+  a playing player, or when the player was moved while paused, it puts the position at the start of the reported
+  beat. On a beat packet it takes the next beat only if its last stored position (not the carried-on one) is at least
+  a fifth into the beat, otherwise it takes the packet as "out of order" and keeps the beat. If such an anchor at the
+  start of a beat is followed by the next beat packet before another status, the position lands on the previous beat,
+  and from then on every beat packet confirms the previous beat and every status accepts it (one beat is less than
+  two): one beat behind (about 470 ms at 128 BPM) until the next jump that beat-link gets right, or the next track (a
+  new beat grid starts anew, usually paused at the cue). Typical triggers: needle search or beat jump landing late in
+  a beat, jogging while paused, loops and hot cues at high tempo, starting LJ Link during a song. Reproduced with the
+  real TimeFinder fed with synthetic NXS2 packets (`BeatLagTest`, characterization), not with a player.
+- **Correction (`BeatLag`).** Our beat listener runs after TimeFinder's (BeatFinder calls TimeFinder first) and takes
+  only TimeFinder's update for this very packet (same timestamp). When TimeFinder has just anchored (the first update
+  for this player or track, or an update that does not continue the last one, since the last beat packet and, while
+  playing, within the last two beats; or a beat update more than a beat away from the last seen one, an anchor the
+  20 ms poll missed) and the beat packet left it on the anchored beat, and that beat's place in the bar (grid) differs
+  from the beat packet's while the next beat matches, TimeFinder is one beat behind; that beat's length is added to its
+  position. A running correction is confirmed again on every beat packet; a new one never starts without such an
+  anchor, so a grid whose bar count is one beat off the player's for the whole track (edited, unsaved, outdated) does
+  not shift a right position in normal play (QS 2026-12-26). Remaining edge case: TimeFinder anchors on a beat and that
+  beat's own packet arrives only afterwards (e.g. a quantised hot cue exactly on the beat); with such a shifted grid a
+  wrong one-beat correction can then start and lasts until the next jump. Accepted for the alpha. An update older than the last one (the poll and the beat thread race)
+  is ignored. The correction ends as soon as TimeFinder's next update does not continue the last one (a jump, a cue,
+  another beat grid) or TimeFinder has no position. Not while the player loops (a loop of three beats would look the
+  same), not for precise positions, not without a meaningful beat within the bar, never another amount than one
+  beat. The position poll reads TimeFinder's newest update once and carries it on with the same arithmetic as
+  `TimeFinder.getTimeFor` (milliseconds plus pitch times elapsed, backwards in reverse), so update and correction
+  belong together. Everything that uses the position follows: waveform, time display, Ableton Link bar phase,
+  VJ-Link, OS2L. The problem report says per player how often a lag was corrected ("one-beat position lag of
+  beat-link corrected N times"). Assumption: the beat within the bar in the beat packet comes from the same rekordbox
+  grid as BeatGridFinder's (true for the CDJs beat-link describes; unknown for the XDJ-AZ/Opus Quad, where it is
+  skipped when the status says it is not meaningful).
+- **Reverse.** `Deck.velocity` of an NXS2 or older player was the pitch (+1.0) even while it played backwards, so the
+  browser carried the playhead forwards while the positions went back (snaps every fraction of a second, slow
+  catch-up afterwards). The status direction (`isPlayingBackwards`, the same TimeFinder uses) now gives the sign,
+  also for the CDJ-3000's "speed as pitch" case.
+- Not changed: the browser's smoothing (ADR-024), beat-link's guess that a player that stops within a beat of a cue
+  jumped to that cue (shown while paused; on play the beat packets catch it, or `BeatLag` does), loops of a beat or
+  less on NXS2 (beat-link is up to a beat off inside the loop, it ends with the loop).
+
+## ADR-048: Automatic rejoin after a network loss; network loss told apart from a player number conflict (Alpha)
+Status: Alpha (2026-12-26). Support case (Discord, 20 Dec 2026): 3x CDJ-3000, DJM-V10 behind a Wi-Fi bridge, MacBook Pro
+Intel; LJ Link loses players and mixer in the middle of a set, a restart helps only sometimes. Cause at the user's side
+unknown (no version, report or log). The bug below is from the code, not reproduced on hardware; background: see
+internal handoff 2026-12-26-verbindungsverlust.
+
+- **Bug.** When beat-link shut the virtual CDJ down, LJ Link took it as a player number conflict: one rejoin attempt
+  after 3 s x count, then "error" for good; four losses within a minute each gave the error "Another device on the
+  network keeps taking LJ Link's player number". beat-link also shuts down on a socket error ("likely network change":
+  Wi-Fi off, address gone or changed, adapter unplugged). The rejoin held the `lifecycle` lock while `VirtualCdj.start()`
+  waited up to 100 s (twice) for devices; `stop()` did not interrupt it, so "Search again", "Stop" and the diagnostics
+  could hang for minutes.
+- **Cause from beat-link's log line.** beat-link 8.0.0 logs the reason on the thread that then calls `stop()`
+  (`VirtualCdj.java` 996, 1212: "likely network change"; 2865: "claimed it owns our device number"; `DeviceFinder` 263);
+  the lifecycle listener is told afterwards on a thread of its own. `LogBuffer` already passes every line to
+  `ProDjLinkSource.noteLogLine`, which keeps the cause for 10 s. Only "claimed it owns our device number" counts as a
+  conflict (the old handling with up to three rejoins stays). A loss without a logged reason is treated like a network
+  loss: retrying cannot do harm there, giving up can. In the conflict path, too, a rejoin attempt that fails is now
+  tried again with the backoff below instead of ending at once; the limit of three conflicts in a row is unchanged.
+- **Rejoin (`NetworkRejoin`).** Pauses of 2, 5, 10, 15 s, then every 30 s, as long as the search runs; a pause ends when
+  the DeviceFinder sees devices again after it saw none, so LJ Link rejoins as soon as the network is back. Each attempt
+  starts the DeviceFinder again if its socket broke, waits without the lock until the devices had time to announce
+  themselves (as on the first join), then joins under the lock. One rejoin thread at most; a loss while the last
+  attempt is finishing gives another round (counter checked under the same lock). `stop()` interrupts the thread
+  before it takes the `lifecycle` lock; an interrupted `VirtualCdj.start()` returns at once. An exception from an
+  attempt or from the device check does not end the thread (an `Error` does). "Connected" is only shown after a join
+  when no loss came while it ran and no other rejoin is running (checked under the same lock that sets the loss
+  message), so the loss message cannot be covered while LJ Link is still reconnecting. Message while waiting:
+  "Network connection to the DJ devices lost. LJ Link reconnects automatically as soon as they are back …" (DE/EN).
+- **Diagnostics.** "network connection lost N times (last HH:MM:SS), rejoin attempts N, rejoined N times (last ...),
+  reconnecting now, last attempt failed with <exception class>": counts and local times only, no addresses.
+- Not changed: the first join after "Search" still ends with "Connection to the DJ network failed" when it fails (no
+  case for it yet); a BeatFinder that stops alone (port 50001 socket error) is only started again with the next join.

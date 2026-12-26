@@ -29,6 +29,8 @@ final class Deck {
     /** True for players whose position is only estimated between beats (NXS2 and older): it stalls and jumps, so while
      * such a player plays its speed is taken from the pitch instead of being measured. */
     volatile boolean coarsePosition;
+    /** True while the player plays backwards (reverse); {@link #speed} is the amount, this the direction. */
+    volatile boolean reverse;
     /** True while the light desk link takes its tempo from this deck. */
     volatile boolean sendingBpm;
     /** True while LJ Link leads the Ableton Link session with this deck's tempo. */
@@ -284,8 +286,10 @@ final class Deck {
                     double raw = Math.max(-8, Math.min(8, (ms - first[1]) / span));
                     // Playing normally: the reported pitch is exact, the measured speed is only noise around it
                     // (NXS2 positions are interpolated and jump by up to 0.2 s). Scratching, nudging and stopping differ clearly.
-                    if (playing && (coarsePosition || Math.abs(raw - speed) < 0.35)) {
-                        velocity = speed;
+                    // In reverse the pitch is the amount and the direction is backwards.
+                    double expected = reverse ? -speed : speed;
+                    if (playing && (coarsePosition || Math.abs(raw - expected) < 0.35)) {
+                        velocity = expected;
                     } else {
                         velocity = Math.abs(raw) < 0.005 ? 0 : velocity * 0.3 + raw * 0.7;
                     }

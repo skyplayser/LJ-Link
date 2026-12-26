@@ -257,15 +257,26 @@ class SuiteDiagnoseTest {
         assertDoesNotThrow(d::stop);
         assertFalse(Files.exists(notADir.resolve("diagnose")));
 
+        // A file where diagnose/ should be: creating the folder fails on every system.
+        Path blocked = tmp.resolve("blocked");
+        Files.createDirectories(blocked);
+        Files.writeString(blocked.resolve("diagnose"), "a file where the folder should be");
+        SuiteDiagnose b = new SuiteDiagnose(blocked, "1", new FakeSource(), System::currentTimeMillis);
+        assertDoesNotThrow(() -> b.tick());
+        assertDoesNotThrow(b::stop);
+        assertTrue(Files.isRegularFile(blocked.resolve("diagnose")));
+
+        // A read-only folder, where the system supports it (Windows ignores setWritable(false) on folders).
         Path readOnly = tmp.resolve("ro");
         Files.createDirectories(readOnly.resolve("diagnose"));
-        assertTrue(readOnly.resolve("diagnose").toFile().setWritable(false));
-        try {
-            SuiteDiagnose r = new SuiteDiagnose(readOnly, "1", new FakeSource(), System::currentTimeMillis);
-            assertDoesNotThrow(() -> r.tick());
-            assertDoesNotThrow(r::stop);
-        } finally {
-            readOnly.resolve("diagnose").toFile().setWritable(true);
+        if (readOnly.resolve("diagnose").toFile().setWritable(false)) {
+            try {
+                SuiteDiagnose r = new SuiteDiagnose(readOnly, "1", new FakeSource(), System::currentTimeMillis);
+                assertDoesNotThrow(() -> r.tick());
+                assertDoesNotThrow(r::stop);
+            } finally {
+                readOnly.resolve("diagnose").toFile().setWritable(true);
+            }
         }
 
         SuiteDiagnose.Source failing = new SuiteDiagnose.Source() {

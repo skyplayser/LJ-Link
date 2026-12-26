@@ -59,6 +59,8 @@ const DE = {
   "Another device on the network keeps taking LJ Link's player number. Check that no second LJ Link or Beat Link program is running, then search again.": "Ein anderes Gerät im Netzwerk nimmt LJ Link immer wieder die Player-Nummer weg. Prüfe, dass kein zweites LJ Link oder Beat-Link-Programm läuft, und suche dann erneut.",
   "Another program on this computer uses Pro DJ Link (a second LJ Link, Beat Link Trigger, rekordbox …). Reconnecting …": "Ein anderes Programm auf diesem Computer nutzt Pro DJ Link (ein zweites LJ Link, Beat Link Trigger, rekordbox …). Verbinde neu …",
   "The connection to the players was taken over. Reconnecting …": "Die Verbindung zu den Playern wurde übernommen. Verbinde neu …",
+  "Network connection to the DJ devices lost. LJ Link reconnects automatically as soon as they are back …": "Netzwerkverbindung zu den DJ-Geräten weg. LJ Link verbindet sich automatisch neu, sobald sie wieder da sind …",
+  "The connection to the DJ devices was lost. LJ Link reconnects automatically …": "Die Verbindung zu den DJ-Geräten ist abgebrochen. LJ Link verbindet sich automatisch neu …",
   "Connection to the DJ network failed. Please try again.": "Verbindung zum DJ-Netzwerk fehlgeschlagen. Bitte erneut versuchen.",
   "Demo mode – no real hardware": "Demo-Modus – keine echte Hardware",
   "Error: {x}": "Fehler: {x}",

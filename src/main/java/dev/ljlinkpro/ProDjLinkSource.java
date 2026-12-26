@@ -15,6 +15,7 @@ import org.deepsymmetry.beatlink.data.BeatGridFinder;
 import org.deepsymmetry.beatlink.data.CrateDigger;
 import org.deepsymmetry.beatlink.data.MetadataFinder;
 import org.deepsymmetry.beatlink.data.TimeFinder;
+import org.deepsymmetry.beatlink.data.TrackPositionUpdate;
 import org.deepsymmetry.beatlink.data.TrackMetadata;
 import org.deepsymmetry.beatlink.data.WaveformFinder;
 import org.deepsymmetry.beatlink.data.WaveformListener;
@@ -45,7 +46,56 @@ final class ProDjLinkSource implements DeckSource {
     private volatile int lostInARow;
     private volatile int lostTotal;
     private volatile String lostReason;
-    private volatile long joinedAt;
+    volatile long joinedAt;
+
+    /**
+     * Why beat-link shut the virtual CDJ down, from the log line it writes right before (beat-link 8.0.0:
+     * VirtualCdj.java 996 and 1212 "likely network change", 2865 "claimed it owns our device number", DeviceFinder 263).
+     * The line is written on the thread that then calls stop(); the lifecycle listener is told later on a thread of its
+     * own (LifecycleParticipant.deliverLifecycleAnnouncement), so the hint is there before {@link #onVirtualCdjLost}.
+     */
+    enum LossCause { NETWORK, NUMBER_CLAIMED, UNKNOWN }
+
+    /** How long a hint explains a following loss. */
+    static final long LOSS_HINT_MS = 10_000;
+    private static volatile LossCause lossHint;
+    private static volatile long lossHintAt;
+
+    static final String NETWORK_LOST = "Network connection to the DJ devices lost. LJ Link reconnects automatically as soon as they are back …";
+    static final String CONNECTION_LOST = "The connection to the DJ devices was lost. LJ Link reconnects automatically …";
+
+    /** Network losses (socket errors), rejoin attempts and successful rejoins since the search started, for the diagnostics. */
+    private volatile int networkLosses;
+    private volatile long lastNetworkLossAt;
+    private final java.util.concurrent.atomic.AtomicInteger rejoinAttempts = new java.util.concurrent.atomic.AtomicInteger();
+    private volatile int rejoins;
+    private volatile long lastRejoinAt;
+    private volatile String lastRejoinError;
+
+    /**
+     * The automatic rejoin (one thread at most). {@code losses} counts the losses that asked for a rejoin,
+     * {@code joinedAfter} the count when the successful attempt began: a loss during or after it needs another round.
+     * Guarded by rejoinLock.
+     */
+    private final Object rejoinLock = new Object();
+    private Thread rejoinThread;
+    private int losses;
+    private int joinedAfter = -1;
+
+    // Replaceable in tests: the waiting, one attempt to join, and whether devices are seen.
+    NetworkRejoin.Sleeper rejoinSleeper = Thread::sleep;
+    NetworkRejoin.Attempt rejoinAttempt = this::rejoinOnce;
+    java.util.function.BooleanSupplier devicesVisible = ProDjLinkSource::devicesVisibleNow;
+
+    Thread rejoinThread() {
+        synchronized (rejoinLock) {
+            return rejoinThread;
+        }
+    }
+
+    int lostInARow() {
+        return lostInARow;
+    }
 
     /**
      * Player numbers LJ Link gave up because a real device announced the same number while LJ Link had it (issue #2: an
@@ -131,7 +181,7 @@ final class ProDjLinkSource implements DeckSource {
         }
     };
     /** Joining and stopping exclude each other: stop() waits for a join in progress, a join after stop() does nothing. */
-    private final Object lifecycle = new Object();
+    final Object lifecycle = new Object();
 
     /** A device that announced itself since the search started, kept after it left: for the diagnostics only. */
     static final class SeenDevice {
@@ -162,6 +212,8 @@ final class ProDjLinkSource implements DeckSource {
     private final java.util.Map<Integer, Beat> lastBeat = new java.util.concurrent.ConcurrentHashMap<>();
     /** Per player: bridges short gaps of TimeFinder's position (see {@link PositionHold}). */
     private final java.util.Map<Integer, PositionHold> holds = new java.util.concurrent.ConcurrentHashMap<>();
+    /** Per player: corrects TimeFinder's lasting lag of one beat (see {@link BeatLag}). */
+    private final java.util.Map<Integer, BeatLag> lags = new java.util.concurrent.ConcurrentHashMap<>();
     /** The effective tempo of the status packets of the last {@link TempoTrace#WINDOW_NANOS} per player. */
     private final java.util.Map<Integer, TempoTrace> statusTempo = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.Map<Integer, TempoTrace> beatTempo = new java.util.concurrent.ConcurrentHashMap<>();
@@ -231,8 +283,12 @@ final class ProDjLinkSource implements DeckSource {
             wf.setFindDetails(true);
             wf.setPreferredStyle(WaveformFinder.WaveformStyle.RGB);
             wf.addWaveformListener(waveformListener);
+            int lossesAtJoin = lossCount();
             String note = join();
             if (note == null) {
+                if (!stopped) {
+                    hub.setState("error", "live", JOIN_FAILED);
+                }
                 return;
             }
 
@@ -252,8 +308,8 @@ final class ProDjLinkSource implements DeckSource {
                 positions.scheduleAtFixedRate(this::checkXdjAzStatus, 1, 1, TimeUnit.SECONDS);
             }
 
-            if (lostInARow == 0 && !stopped) {
-                hub.setState("monitoring", "live", note);
+            if (lostInARow == 0) {
+                showConnected(note, lossesAtJoin);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -269,9 +325,11 @@ final class ProDjLinkSource implements DeckSource {
         }
     }
 
+    static final String JOIN_FAILED = "Connection to the DJ network failed. Please try again.";
+
     /**
      * Starts the virtual CDJ and the finders; the listeners were registered once before. Returns the status note,
-     * or null when joining failed (the error is already shown).
+     * or null when joining failed or the search was stopped (the caller shows the error or tries again).
      */
     private String join() throws Exception {
         synchronized (lifecycle) {
@@ -282,9 +340,9 @@ final class ProDjLinkSource implements DeckSource {
         }
     }
 
+    /** Returns null when the virtual CDJ did not start; the caller shows the error or tries again. */
     private String joinLocked() throws Exception {
         if (!startVirtualCdj()) {
-            hub.setState("error", "live", "Connection to the DJ network failed. Please try again.");
             return null;
         }
         virtualCdjStarted = true;
@@ -390,6 +448,39 @@ final class ProDjLinkSource implements DeckSource {
         if (a != null) {
             lastMixerAssignment = a;
         }
+        LossCause c = lossCauseOf(line);
+        if (c != null) {
+            lossHintAt = System.currentTimeMillis();
+            lossHint = c;
+        }
+    }
+
+    /** Tests: no hint is left over for the next loss. */
+    static void forgetLossHint() {
+        lossHint = null;
+    }
+
+    /** The cause one of beat-link's log lines names for shutting down, or null when the line names none. */
+    static LossCause lossCauseOf(String line) {
+        if (line == null) {
+            return null;
+        }
+        if (line.contains("claimed it owns our device number")) {
+            return LossCause.NUMBER_CLAIMED;
+        }
+        if (line.contains("likely network change") || line.contains("Problem reading from DeviceAnnouncement socket")
+                || line.contains("VirtualCDJ stopping because DeviceFinder has stopped")) {
+            return LossCause.NETWORK;
+        }
+        return null;
+    }
+
+    /** The cause of the loss now: the last hint if it is recent (used once), otherwise UNKNOWN. */
+    static LossCause takeLossCause(long now) {
+        LossCause c = lossHint;
+        long at = lossHintAt;
+        lossHint = null;
+        return c != null && now - at <= LOSS_HINT_MS && now >= at ? c : LossCause.UNKNOWN;
     }
 
     /**
@@ -627,9 +718,12 @@ final class ProDjLinkSource implements DeckSource {
                 }
                 hub.setOwnNumber(null);
             }
+            int lossesAtJoin = lossCount();
             String note = join();
-            if (note != null && !stopped && lostInARow == 0) {
-                hub.setState("monitoring", "live", note);
+            if (note == null && !stopped) {
+                hub.setState("error", "live", JOIN_FAILED);
+            } else if (note != null && lostInARow == 0) {
+                showConnected(note, lossesAtJoin);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -642,15 +736,31 @@ final class ProDjLinkSource implements DeckSource {
         }
     }
 
-    /** The virtual CDJ was shut down by beat-link (another device defended our player number): explain it and rejoin. */
-    private void onVirtualCdjLost() {
+    /**
+     * The virtual CDJ was shut down by beat-link. A network loss (socket error: Wi-Fi off, address gone or changed,
+     * adapter unplugged) is retried until it works (ADR-048); only a real player number conflict counts towards giving up.
+     */
+    void onVirtualCdjLost() {
+        long now = System.currentTimeMillis();
+        LossCause cause = takeLossCause(now);
+        hub.setOwnNumber(null);
+        lostTotal++;
+        if (cause != LossCause.NUMBER_CLAIMED) {
+            networkLosses++;
+            lastNetworkLossAt = now;
+            lostReason = cause == LossCause.NETWORK
+                    ? "a network loss (socket error, likely network change)"
+                    : "a lost connection (beat-link logged no reason)";
+            System.err.println("Virtual CDJ was shut down by " + lostReason + ", " + networkLosses
+                    + " in total: reconnecting automatically.");
+            startRejoin(NetworkRejoin.BACKOFF_MS[0], cause == LossCause.NETWORK ? NETWORK_LOST : CONNECTION_LOST);
+            return;
+        }
         // A connection that held for a minute counts as healthy again; only quick repeats are a conflict.
-        if (System.currentTimeMillis() - joinedAt > 60_000) {
+        if (now - joinedAt > 60_000) {
             lostInARow = 0;
         }
         lostInARow++;
-        lostTotal++;
-        hub.setOwnNumber(null);
         String local = localBeatLinkDevice();
         lostReason = local != null
                 ? "another Pro DJ Link program on this computer (" + local + ")"
@@ -662,29 +772,155 @@ final class ProDjLinkSource implements DeckSource {
                     : "Another device on the network keeps taking LJ Link's player number. Check that no second LJ Link or Beat Link program is running, then search again.");
             return;
         }
-        hub.setState("searching", "live", local != null
+        startRejoin(3000L * lostInARow, local != null
                 ? "Another program on this computer uses Pro DJ Link (a second LJ Link, Beat Link Trigger, rekordbox …). Reconnecting …"
                 : "The connection to the players was taken over. Reconnecting …");
-        Thread t = new Thread(() -> {
-            try {
-                Thread.sleep(3000L * lostInARow);
-                if (stopped || VirtualCdj.getInstance().isRunning()) {
-                    return;
+    }
+
+    /**
+     * Shows {@code message} and starts the automatic rejoin, unless one is running (that one then also covers this loss).
+     * Never while stopped. The message is set under the same lock as {@link #showConnected}, so a join finishing at the
+     * same moment cannot cover it with "Connected".
+     */
+    private void startRejoin(long firstDelayMs, String message) {
+        synchronized (rejoinLock) {
+            hub.setState("searching", "live", message);
+            losses++;
+            if (stopped || rejoinThread != null) {
+                return;
+            }
+            Thread t = new Thread(() -> runRejoin(firstDelayMs), "prodjlink-rejoin");
+            t.setDaemon(true);
+            rejoinThread = t;
+            t.start();
+        }
+    }
+
+    private void runRejoin(long firstDelayMs) {
+        long first = firstDelayMs;
+        try {
+            while (true) {
+                new NetworkRejoin(first, () -> stopped || Thread.currentThread().isInterrupted(), devicesVisible,
+                        this::countedRejoinAttempt, rejoinSleeper, this::rejoinFailed).run();
+                synchronized (rejoinLock) {
+                    // Checked and cleared under the same lock as startRejoin: no loss falls between the two.
+                    if (stopped || Thread.currentThread().isInterrupted() || joinedAfter == losses) {
+                        rejoinThread = null;
+                        return;
+                    }
                 }
-                String note = join();
-                if (note != null && !stopped) {
-                    hub.setState("monitoring", "live", note);
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            } catch (Exception e) {
-                if (!stopped) {
-                    hub.setState("error", "live", "Pro DJ Link: " + e.getMessage());
+                first = NetworkRejoin.BACKOFF_MS[0]; // lost again while the join was finishing
+            }
+        } finally {
+            synchronized (rejoinLock) {
+                if (rejoinThread == Thread.currentThread()) {
+                    rejoinThread = null;
                 }
             }
-        }, "prodjlink-rejoin");
-        t.setDaemon(true);
-        t.start();
+        }
+    }
+
+    /** Losses that asked for a rejoin so far; a join compares it before and after (see {@link #showConnected}). */
+    int lossCount() {
+        synchronized (rejoinLock) {
+            return losses;
+        }
+    }
+
+    /**
+     * Shows the connection as up after a join that began when {@link #lossCount} was {@code lossesAtJoin}. Not when the
+     * search stopped, a loss came meanwhile, or another thread's rejoin is running: their "connection lost …
+     * reconnecting" message stays until that rejoin succeeds.
+     */
+    void showConnected(String note, int lossesAtJoin) {
+        synchronized (rejoinLock) {
+            if (stopped || losses != lossesAtJoin || (rejoinThread != null && rejoinThread != Thread.currentThread())) {
+                return;
+            }
+            hub.setState("monitoring", "live", note);
+        }
+    }
+
+    private boolean countedRejoinAttempt() throws Exception {
+        rejoinAttempts.incrementAndGet();
+        int before;
+        synchronized (rejoinLock) {
+            before = losses;
+        }
+        boolean done = rejoinAttempt.join();
+        if (done) {
+            synchronized (rejoinLock) {
+                joinedAfter = before;
+            }
+        }
+        if (done && !stopped) {
+            rejoins++;
+            lastRejoinAt = System.currentTimeMillis();
+            lastRejoinError = null;
+        }
+        return done;
+    }
+
+    private void rejoinFailed(Exception e) {
+        if (stopped) {
+            return;
+        }
+        lastRejoinError = e.getClass().getSimpleName();
+        System.err.println("Rejoin attempt failed, trying again: " + e);
+    }
+
+    /** True while the DeviceFinder sees DJ Link devices. */
+    private static boolean devicesVisibleNow() {
+        try {
+            DeviceFinder f = DeviceFinder.getInstance();
+            return f.isRunning() && !f.getCurrentDevices().isEmpty();
+        } catch (IllegalStateException e) {
+            return false; // stopped meanwhile
+        }
+    }
+
+    /**
+     * One rejoin attempt: starts the DeviceFinder again if its socket broke too, gives the devices time to announce
+     * themselves (without the lifecycle lock) and joins. False while no device is seen or the join failed: try again.
+     */
+    private boolean rejoinOnce() throws Exception {
+        if (stopped) {
+            return true;
+        }
+        int lossesAtJoin = lossCount();
+        DeviceFinder finder = DeviceFinder.getInstance();
+        if (!VirtualCdj.getInstance().isRunning()) {
+            synchronized (lifecycle) {
+                if (stopped) {
+                    return true;
+                }
+                if (!finder.isRunning()) {
+                    finder.start();
+                }
+            }
+            if (!devicesVisibleNow()) {
+                return false;
+            }
+            long first;
+            try {
+                first = finder.getFirstDeviceTime();
+            } catch (IllegalStateException e) {
+                return false;
+            }
+            long wait = first > 0 ? SEEN_BEFORE_CHOOSING_MS - (System.currentTimeMillis() - first) : 0;
+            if (wait > 0) {
+                rejoinSleeper.sleep(wait); // so LJ Link chooses its number knowing all devices, as on the first join
+            }
+        }
+        String note = join();
+        if (note == null) {
+            return stopped;
+        }
+        if (!stopped) {
+            System.err.println("Rejoined the Pro DJ Link network.");
+            showConnected(note, lossesAtJoin);
+        }
+        return true;
     }
 
     /** A device announcing itself from one of this computer's own addresses (another beat-link program), or null. */
@@ -773,6 +1009,7 @@ final class ProDjLinkSource implements DeckSource {
             statusTempo.computeIfAbsent(s.getDeviceNumber(), k -> new TempoTrace()).add(System.nanoTime(), d.effectiveBpm);
         }
         d.speed = s.getPitch() / (double) NORMAL_PITCH;
+        d.reverse = s.isPlayingBackwards();
         // Only the CDJ-3000 sends its exact position several times per second; older players are interpolated between beats.
         d.coarsePosition = d.name == null || !d.name.contains("3000");
         d.pitchPercent = loaded ? (s.getPitch() - NORMAL_PITCH) * 100.0 / NORMAL_PITCH : 0;
@@ -804,12 +1041,29 @@ final class ProDjLinkSource implements DeckSource {
             countPacket(player, "Beat duplicate");
             return; // the same packet a second time: one beat, not two, for the light desk
         }
-        d.beatPacketInBar = beatInBar(b, latestStatus(b));
+        DeviceUpdate status = latestStatus(b);
+        d.beatPacketInBar = beatInBar(b, status);
+        checkBeatLag(player, b, d.beatPacketInBar, status);
         d.beatPacketNanos = now;
         d.beatPacketCount++;
         lastBeat.put(player, b);
         if (b.getBpm() > 0 && b.getBpm() != 0xFFFF) {
             beatTempo.computeIfAbsent(player, k -> new TempoTrace()).add(System.nanoTime(), b.getEffectiveTempo());
+        }
+    }
+
+    /** TimeFinder has just taken this beat packet (BeatFinder tells it first): is its position one beat behind? */
+    private void checkBeatLag(int player, Beat b, int inBar, DeviceUpdate status) {
+        try {
+            TimeFinder tf = TimeFinder.getInstance();
+            if (tf.isRunning()) {
+                boolean looping = status instanceof CdjStatus s && s.isLooping();
+                // BeatLag only takes TimeFinder's update for this very packet (it carries the packet's timestamp).
+                lags.computeIfAbsent(player, k -> new BeatLag())
+                        .onBeat(tf.getLatestPositionFor(player), b.getTimestamp(), inBar, looping);
+            }
+        } catch (RuntimeException e) {
+            // stopped meanwhile: the next beat checks again
         }
     }
 
@@ -953,11 +1207,16 @@ final class ProDjLinkSource implements DeckSource {
                 if (d.name.isEmpty()) {
                     d.name = a.getDeviceName();
                 }
-                long t = TimeFinder.getInstance().isRunning() ? TimeFinder.getInstance().getTimeFor(n) : -1;
+                // TimeFinder's newest update, read once, with the correction of a lasting one-beat lag (BeatLag).
+                long nowNanos = System.nanoTime();
+                TrackPositionUpdate u = TimeFinder.getInstance().isRunning() ? TimeFinder.getInstance().getLatestPositionFor(n) : null;
+                BeatLag lag = lags.computeIfAbsent(n, k -> new BeatLag());
+                lag.see(u);
+                long t = lag.apply(u == null ? -1 : BeatLag.timeAt(u, nowNanos));
                 // A short -1 is bridged instead of switching to the coarser beat-grid position and back (ADR-024).
-                double rate = !d.playing ? 0 : Math.abs(d.velocity) > 0.05 ? d.velocity : d.speed;
+                double rate = holdRate(d);
                 t = holds.computeIfAbsent(n, k -> new PositionHold())
-                        .next(t, System.nanoTime(), d.hasTrack, d.trackVersion, rate, () -> positionFromBeatGrid(n));
+                        .next(t, nowNanos, d.hasTrack, d.trackVersion, rate, () -> positionFromBeatGrid(n));
                 d.samplePosition(t);
             }
             long now = System.nanoTime();
@@ -972,6 +1231,17 @@ final class ProDjLinkSource implements DeckSource {
         }
     }
 
+    /** The speed a short gap in TimeFinder's positions is bridged with: the measured one, else the pitch with the direction. */
+    static double holdRate(Deck d) {
+        if (!d.playing) {
+            return 0;
+        }
+        if (Math.abs(d.velocity) > 0.05) {
+            return d.velocity;
+        }
+        return d.reverse ? -d.speed : d.speed;
+    }
+
     @Override
     public java.util.List<java.util.Map<String, Object>> info(int deck) {
         return DeckInspector.sections(deck);
@@ -983,6 +1253,13 @@ final class ProDjLinkSource implements DeckSource {
         stopQuietly(() -> VirtualCdj.getInstance().removeLifecycleListener(virtualCdjLifecycle));
         if (thread != null) {
             thread.interrupt();
+        }
+        // The rejoin waits without the lifecycle lock; interrupted, a join in progress gives up its waiting
+        // (VirtualCdj.start returns false when interrupted), so the lock below is free within moments.
+        synchronized (rejoinLock) {
+            if (rejoinThread != null) {
+                rejoinThread.interrupt();
+            }
         }
         // Waits for a join in progress, so nothing it starts afterwards stays online.
         synchronized (lifecycle) {
@@ -1029,6 +1306,36 @@ final class ProDjLinkSource implements DeckSource {
                 && !ArtFinder.getInstance().isRunning() && !TimeFinder.getInstance().isRunning();
     }
 
+    /**
+     * Network losses and the automatic rejoin, for the diagnostics: counts and local times only (no addresses), or null
+     * when the network was never lost.
+     */
+    String networkLossLine() {
+        int losses = networkLosses;
+        if (losses == 0) {
+            return null;
+        }
+        StringBuilder b = new StringBuilder("network connection lost ").append(losses).append(losses == 1 ? " time" : " times")
+                .append(" (last ").append(clock(lastNetworkLossAt)).append("), rejoin attempts ").append(rejoinAttempts.get())
+                .append(", rejoined ").append(rejoins).append(rejoins == 1 ? " time" : " times");
+        if (rejoins > 0) {
+            b.append(" (last ").append(clock(lastRejoinAt)).append(")");
+        }
+        if (rejoinThread() != null) {
+            b.append(", reconnecting now");
+        }
+        String error = lastRejoinError;
+        if (error != null) {
+            b.append(", last attempt failed with ").append(error);
+        }
+        return b.toString();
+    }
+
+    private static String clock(long millis) {
+        return java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss")
+                .format(java.time.Instant.ofEpochMilli(millis).atZone(java.time.ZoneId.systemDefault()));
+    }
+
     private static void stopQuietly(Runnable r) {
         try {
             r.run();
@@ -1062,6 +1369,10 @@ final class ProDjLinkSource implements DeckSource {
         if (lostTotal > 0) {
             out.add("WARNING: virtual CDJ shut down " + lostTotal + " times, last: " + lostReason);
         }
+        String network = networkLossLine();
+        if (network != null) {
+            out.add("WARNING: " + network);
+        }
         if (numberConflict != null) {
             out.add("WARNING: " + numberConflict);
         }
@@ -1083,6 +1394,10 @@ final class ProDjLinkSource implements DeckSource {
         out.add(virtualCdjLine(false));
         if (lostTotal > 0) {
             out.add("WARNING: the virtual CDJ was shut down " + lostTotal + " times, last because of " + lostReason);
+        }
+        String network = networkLossLine();
+        if (network != null) {
+            out.add("WARNING: " + network);
         }
         if (numberConflict != null) {
             out.add("WARNING: " + numberConflict + "; numbers given up: " + new java.util.TreeSet<>(conflictNumbers));
@@ -1140,6 +1455,7 @@ final class ProDjLinkSource implements DeckSource {
         trackKeys.remove(player);
         trackSince.remove(player);
         holds.remove(player);
+        lags.remove(player);
     }
 
     /**
@@ -1180,6 +1496,11 @@ final class ProDjLinkSource implements DeckSource {
                 }
             } else {
                 b.append(", no beat packets");
+            }
+            BeatLag lag = lags.get(n);
+            if (lag != null && lag.corrections() > 0) {
+                b.append(", one-beat position lag of beat-link corrected ").append(lag.corrections()).append(" times")
+                        .append(lag.correcting() ? " (now)" : "");
             }
             Deck d = hub.existingDeck(n); // only look: asking hub.deck() would bring back the deck of a player that left
             b.append(", synced ").append(s.isSynced()).append(", BPM-only sync ").append(s.isBpmOnlySynced())
